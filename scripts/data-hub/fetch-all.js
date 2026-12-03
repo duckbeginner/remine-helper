@@ -110,7 +110,7 @@ async function main() {
       schedules: {
         activeItems: activeItems,
         activeCount: activeItems.length,
-        totalMasterCount: schedule.totalCount,
+        totalMasterCount: schedule.masterCount || (schedule.masterItems || []).length,
         masterUpdatedAt: nowIso
       },
       metadata: {

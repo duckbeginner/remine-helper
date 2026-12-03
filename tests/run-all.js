@@ -48,6 +48,7 @@ import { run as runOpsUserInspectorTest } from './docs/ops-user-inspector.test.j
 import { run as runOpsPortalUiEnhancementsTest } from './docs/ops-portal-ui-enhancements.test.js';
 import { run as runOpsClusterPrimaryLinkTest } from './docs/ops-cluster-primary-link.test.js';
 import { run as runOpsLosslessLifecycleTest } from './docs/ops-lossless-lifecycle.test.js';
+import { run as runOpsGistTruncationFallbackTest } from './docs/ops-gist-truncation-fallback.test.js';
 import { run as runScheduleFunctionalMatrixTest } from './schedule/schedule-functional-matrix.test.js';
 import { run as runPagesTest } from './docs/pages.test.js';
 import { run as runSeoTest } from './docs/seo.test.js';
@@ -170,6 +171,7 @@ async function main() {
     runOpsPortalUiEnhancementsTest,
     runOpsClusterPrimaryLinkTest,
     runOpsLosslessLifecycleTest,
+    runOpsGistTruncationFallbackTest,
     runScheduleFunctionalMatrixTest,
     runPagesTest,
     runSeoTest

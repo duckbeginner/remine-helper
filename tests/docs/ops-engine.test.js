@@ -66,7 +66,7 @@ export async function run() {
 
   runner.test('Truncated Gist Response: savedFile.content 부재 시 raw_url 및 payload fallback 처리 검증', () => {
     const saveFuncSection = opsHtml.slice(opsHtml.indexOf('async function onSaveToGistClick'));
-    assert(saveFuncSection.includes('savedFile.raw_url'), 'savedFile.raw_url 폴백 조회가 포함되어야 합니다.');
+    assert(saveFuncSection.includes('extractGistFileContent') || saveFuncSection.includes('savedFile.raw_url'), 'extractGistFileContent 또는 savedFile.raw_url 폴백 조회가 포함되어야 합니다.');
     assert(saveFuncSection.includes("payload.files['schedule-overrides.json'].content"),
       'GitHub API truncated 시 전송 성공 확정된 payload 폴백이 포함되어야 합니다.');
   });

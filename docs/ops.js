@@ -221,7 +221,8 @@
     let appliedOverrides = {
       modified: {},
       deleted: new Set(),
-      created: []
+      created: [],
+      deletedLinks: {}
     };
 
     // 현재 화면에서 사용자가 변경하여 [저장 적용]을 눌러야 할 스테이징 데이터
@@ -245,6 +246,138 @@
         deleted: new Set(source.deleted || []),
         created: JSON.parse(JSON.stringify(source.created || []))
       };
+    }
+
+    // GitHub Gist API truncation 대응 안전 파서 (f.truncated: true 시 반드시 raw_url 폴백)
+    async function extractGistFileContent(fileObj, fetchFn = (typeof fetch !== 'undefined' ? fetch : null)) {
+      if (!fileObj || typeof fileObj !== 'object') return null;
+
+      // 1. 만약 truncated가 아니고 content가 유효한 문자열이면 인라인 JSON 파싱
+      if (!fileObj.truncated && typeof fileObj.content === 'string' && fileObj.content.trim()) {
+        try {
+          return JSON.parse(fileObj.content);
+        } catch (e) {
+          console.warn('[Gist Loader] 인라인 content 파싱 실패, raw_url 폴백 시도:', e.message);
+        }
+      }
+
+      // 2. truncated이거나 인라인 파싱에 실패했거나 content가 없는 경우 raw_url로 직접 fetch (캐시 버스팅)
+      if (fileObj.raw_url && typeof fetchFn === 'function') {
+        try {
+          const url = `${fileObj.raw_url}${fileObj.raw_url.includes('?') ? '&' : '?'}t=${Date.now()}`;
+          const res = await fetchFn(url);
+          if (res && res.ok) {
+            return await res.json();
+          }
+        } catch (fetchErr) {
+          console.error('[Gist Loader] raw_url fetch 실패:', fetchErr.message);
+        }
+      }
+
+      // 3. 최후의 폴백: 혹시 truncated 플래그 오류로 content가 온전한 JSON일 가능성 검토
+      if (typeof fileObj.content === 'string' && fileObj.content.trim()) {
+        try {
+          return JSON.parse(fileObj.content);
+        } catch (e) { }
+      }
+
+      return null;
+    }
+
+    // 삭제 일정의 기존 및 대칭 linkedScheduleIds 보존 헬퍼
+    function preserveDeletedLinkedScheduleIds(
+      sourceOverrides,
+      customSchedules = {},
+      remoteOverrides = null,
+      preDeleteLinksMap = null,
+      liveActiveHostLinks = null
+    ) {
+      if (!sourceOverrides || typeof sourceOverrides !== 'object') return sourceOverrides;
+
+      const canonicalIdRe = /^(blip_|mnet_|yt_|custom_)/;
+      const toCanonicalId = (raw) => {
+        if (typeof raw !== 'string') return '';
+        const trimmed = raw.trim();
+        return canonicalIdRe.test(trimmed) ? trimmed : '';
+      };
+
+      const remoteSrc = (remoteOverrides && remoteOverrides.sourceOverrides && typeof remoteOverrides.sourceOverrides === 'object')
+        ? remoteOverrides.sourceOverrides
+        : {};
+
+      const deletedHostIds = new Set();
+      for (const container of [sourceOverrides, customSchedules]) {
+        if (!container || typeof container !== 'object') continue;
+        for (const [id, obj] of Object.entries(container)) {
+          if (id && obj && typeof obj === 'object' && obj.isDeleted) {
+            deletedHostIds.add(id);
+          }
+        }
+      }
+
+      // 활성 호스트별 최종 링크 맵: override(명시적 linkedScheduleIds 배열) > liveActiveHostLinks
+      const effectiveActiveHosts = new Map();
+      const ingestLiveEntry = (hostId, links) => {
+        const cid = toCanonicalId(hostId);
+        if (!cid || deletedHostIds.has(cid) || !Array.isArray(links)) return;
+        effectiveActiveHosts.set(cid, new Set(links.map(toCanonicalId).filter(id => id && id !== cid)));
+      };
+      if (liveActiveHostLinks instanceof Map) {
+        for (const [hostId, links] of liveActiveHostLinks.entries()) {
+          ingestLiveEntry(hostId, links);
+        }
+      } else if (liveActiveHostLinks && typeof liveActiveHostLinks === 'object') {
+        for (const [hostId, links] of Object.entries(liveActiveHostLinks)) {
+          ingestLiveEntry(hostId, links);
+        }
+      }
+
+      for (const container of [sourceOverrides, customSchedules]) {
+        if (!container || typeof container !== 'object') continue;
+        for (const [hostId, hostObj] of Object.entries(container)) {
+          const cid = toCanonicalId(hostId);
+          if (!cid || !hostObj || typeof hostObj !== 'object' || hostObj.isDeleted) continue;
+          if (Array.isArray(hostObj.linkedScheduleIds)) {
+            effectiveActiveHosts.set(cid, new Set(hostObj.linkedScheduleIds.map(toCanonicalId).filter(id => id && id !== cid)));
+          }
+        }
+      }
+
+      for (const [dKey, dObj] of Object.entries(sourceOverrides)) {
+        if (!dKey || !dObj || typeof dObj !== 'object' || !dObj.isDeleted) continue;
+
+        const linkSet = new Set();
+        const addCandidate = (id) => {
+          const cid = toCanonicalId(id);
+          if (cid && cid !== dKey) linkSet.add(cid);
+        };
+
+        const preLinks = preDeleteLinksMap instanceof Map
+          ? preDeleteLinksMap.get(dKey)
+          : (preDeleteLinksMap && typeof preDeleteLinksMap === 'object' ? preDeleteLinksMap[dKey] : null);
+        if (Array.isArray(preLinks)) preLinks.forEach(addCandidate);
+
+        const remoteLinks = remoteSrc[dKey] && remoteSrc[dKey].linkedScheduleIds;
+        if (Array.isArray(remoteLinks)) remoteLinks.forEach(addCandidate);
+
+        for (const [hostId, hostLinkSet] of effectiveActiveHosts.entries()) {
+          if (hostId === dKey) continue;
+          if (hostLinkSet.has(dKey)) {
+            linkSet.add(hostId);
+          } else {
+            linkSet.delete(hostId);
+          }
+        }
+
+        const finalLinks = Array.from(linkSet).sort();
+        if (finalLinks.length > 0) {
+          dObj.linkedScheduleIds = finalLinks;
+        } else {
+          delete dObj.linkedScheduleIds;
+        }
+      }
+
+      return sourceOverrides;
     }
 
     // 파이프라인 수집기 운영 모드 설정 ('auto' | 'review')
@@ -507,7 +640,7 @@
 
     // v2.0 Gist 오버라이드 JSON 데이터를 브라우저 메모리(appliedOverrides) 구조로 단일 정규화 파싱
     function parseOverridesV2IntoMemory(overridesJson) {
-      const memory = { modified: {}, deleted: new Set(), created: [] };
+      const memory = { modified: {}, deleted: new Set(), created: [], deletedLinks: {} };
       if (!overridesJson || typeof overridesJson !== 'object') return memory;
 
       // 1. filterRules 파싱
@@ -544,6 +677,12 @@
           if (sVal.isDeleted) {
             memory.deleted.add(sId);
             if (sVal.id) memory.deleted.add(sVal.id);
+            if (Array.isArray(sVal.linkedScheduleIds) && sVal.linkedScheduleIds.length > 0) {
+              const normalized = normalizeLinkedScheduleIds(sVal.linkedScheduleIds);
+              if (normalized.length > 0) {
+                memory.deletedLinks[sId] = normalized;
+              }
+            }
           } else {
             memory.modified[sId] = sVal;
           }
@@ -658,31 +797,12 @@
               const gistData = await apiRes.json();
               const coreFile = gistData.files && gistData.files['core.json'];
               if (coreFile) {
-                if (coreFile.content) {
-                  try {
-                    window.latestGistCoreData = JSON.parse(coreFile.content);
-                  } catch (ce) { }
-                } else if (coreFile.raw_url) {
-                  try {
-                    const cRes = await fetch(`${coreFile.raw_url}${coreFile.raw_url.includes('?') ? '&' : '?'}t=${Date.now()}`);
-                    if (cRes.ok) window.latestGistCoreData = await cRes.json();
-                  } catch (ce) { }
-                }
+                const coreData = await extractGistFileContent(coreFile);
+                if (coreData) window.latestGistCoreData = coreData;
               }
               const overFile = gistData.files && gistData.files['schedule-overrides.json'];
               if (overFile) {
-                if (overFile.content) {
-                  try {
-                    overridesJson = JSON.parse(overFile.content);
-                  } catch (pe) { }
-                } else if (overFile.raw_url) {
-                  try {
-                    const rawRes = await fetch(`${overFile.raw_url}${overFile.raw_url.includes('?') ? '&' : '?'}t=${Date.now()}`);
-                    if (rawRes.ok) {
-                      overridesJson = await rawRes.json();
-                    }
-                  } catch (re) { }
-                }
+                overridesJson = await extractGistFileContent(overFile);
               }
             }
           } catch (e) { }
@@ -695,6 +815,13 @@
               overridesJson = await rawRes.json();
             }
           } catch (e) { }
+        }
+
+        if (!overridesJson) {
+          console.warn('[Gist Loader] 원격 schedule-overrides.json을 로드할 수 없습니다. 오프라인이거나 네트워크 오류일 수 있습니다.');
+          if (typeof showToast === 'function') {
+            showToast('⚠️ 원격 보정 규칙 로드 실패. 네트워크 연결을 확인하세요.', 5000);
+          }
         }
 
         // 2-1. v2.0 통합 파서로 appliedOverrides 확정 및 기준 스냅샷 갱신
@@ -3998,18 +4125,7 @@
             const latestGist = await latestRes.json();
             const f = latestGist.files && latestGist.files['schedule-overrides.json'];
             if (f) {
-              if (f.content) {
-                try {
-                  remoteOverrides = JSON.parse(f.content);
-                } catch (pe) { }
-              } else if (f.raw_url) {
-                try {
-                  const rawRes = await fetch(`${f.raw_url}${f.raw_url.includes('?') ? '&' : '?'}t=${Date.now()}`);
-                  if (rawRes.ok) {
-                    remoteOverrides = await rawRes.json();
-                  }
-                } catch (re) { }
-              }
+              remoteOverrides = await extractGistFileContent(f);
             }
           }
         } catch (fetchErr) {
@@ -4059,6 +4175,7 @@
           }
 
           remoteMem.deleted.forEach(d => appliedOverrides.deleted.add(d));
+          appliedOverrides.deletedLinks = { ...appliedOverrides.deletedLinks, ...remoteMem.deletedLinks };
           appliedOverrides.modified = { ...appliedOverrides.modified, ...remoteMem.modified };
           remoteMem.created.forEach(rc => {
             const rcId = rc.id || getScheduleKey(rc);
@@ -4089,6 +4206,27 @@
           if (mVal && (mVal._isCustom || (mKey && String(mKey).startsWith('custom_')))) {
             mergedCreatedMap.set(mKey, { ...mVal, _originKey: mKey, _isCustom: true });
             delete mergedModified[mKey];
+          }
+        });
+
+        // 삭제 대상 일정의 기존 linkedScheduleIds 백업 (저장 시 대칭 링크 유실 방지, 오프라인 시에도 appliedOverrides.deletedLinks 보존)
+        const preDeleteLinksMap = new Map();
+        mergedDeleted.forEach(dKey => {
+          const candidates = [];
+          const storedDeletedLinks = appliedOverrides.deletedLinks && appliedOverrides.deletedLinks[dKey];
+          if (Array.isArray(storedDeletedLinks)) {
+            candidates.push(...storedDeletedLinks);
+          }
+          if (mergedModified[dKey] && Array.isArray(mergedModified[dKey].linkedScheduleIds)) {
+            candidates.push(...mergedModified[dKey].linkedScheduleIds);
+          }
+          const liveItem = allSchedules.find(item => item && (item.id === dKey || item._originKey === dKey || getScheduleKey(item) === dKey));
+          if (liveItem && Array.isArray(liveItem.linkedScheduleIds)) {
+            candidates.push(...liveItem.linkedScheduleIds);
+          }
+          const normalized = normalizeLinkedScheduleIds(candidates);
+          if (normalized.length > 0) {
+            preDeleteLinksMap.set(dKey, normalized);
           }
         });
 
@@ -4127,7 +4265,7 @@
         });
 
         const sourceOverrides = {};
-        // 1) 삭제 일정 등록 (Canonical 접두사 검증 가드 및 Falsy 필터링 - SEC-03)
+        // 1) 삭제 일정 등록 (Canonical 접두사 검증 가드 및 Falsy 필터링 - SEC-03, custom_은 customSchedules 단일 SSOT 유지)
         const validIdPrefixRegex = /^(custom_|blip_|mnet_|yt_)/;
         mergedDeleted.forEach(dKey => {
           if (!dKey || typeof dKey !== 'string' || !dKey.trim()) return;
@@ -4135,6 +4273,7 @@
             console.warn(`[SEC-03] 비표준 삭제 키 제외: ${dKey}`);
             return;
           }
+          if (dKey.startsWith('custom_')) return;
           sourceOverrides[dKey] = { isDeleted: true };
         });
 
@@ -4165,6 +4304,17 @@
             sourceOverrides[mKey] = diff;
           }
         });
+
+        // 3) 삭제 일정의 기존 및 활성 호스트 대칭 링크(linkedScheduleIds) 보존
+        // allSchedules 기반 실제 활성 호스트 링크 상태를 함께 전달하여 computePureDiff === null 언링크 시에도 유령 링크 제거
+        const liveActiveHostLinks = new Map();
+        allSchedules.forEach(item => {
+          if (!item || item._isDeleted) return;
+          const liveId = item.id || item._originKey || getScheduleKey(item);
+          if (!liveId || typeof liveId !== 'string' || mergedDeleted.has(liveId)) return;
+          liveActiveHostLinks.set(liveId, normalizeLinkedScheduleIds(item.linkedScheduleIds || []));
+        });
+        preserveDeletedLinkedScheduleIds(sourceOverrides, customSchedules, remoteOverrides, preDeleteLinksMap, liveActiveHostLinks);
 
         // [Circuit Breaker: 안전 차단기] 기존 원격 또는 로컬 기준선 대비 비정상 데이터/연결 급감 방어 가드 (Fail-Closed)
         const baselineSourceCount = (remoteOverrides && remoteOverrides.sourceOverrides && typeof remoteOverrides.sourceOverrides === 'object')
@@ -4287,26 +4437,8 @@
         }
 
         // GitHub Gist API는 파일 크기/수정 누적 시 truncated: true로 본문(content)을 생략할 수 있음
-        // 4계층 Fail-Safe: content -> raw_url -> 확정 전송된 payload Fallback
-        let confirmedOverrides = null;
-        if (savedFile.content) {
-          try {
-            confirmedOverrides = JSON.parse(savedFile.content);
-          } catch (parseErr) {
-            console.warn('savedFile.content 파싱 실패, raw_url/payload 폴백 시도:', parseErr);
-          }
-        }
-
-        if (!confirmedOverrides && savedFile.raw_url) {
-          try {
-            const rawRes = await fetch(`${savedFile.raw_url}${savedFile.raw_url.includes('?') ? '&' : '?'}t=${Date.now()}`);
-            if (rawRes.ok) {
-              confirmedOverrides = await rawRes.json();
-            }
-          } catch (rawErr) {
-            console.warn('savedFile.raw_url 조회 실패, payload 폴백 시도:', rawErr);
-          }
-        }
+        // 3계층 Fail-Safe: extractGistFileContent (인라인/savedFile.raw_url 캐시버스팅) -> 확정 전송된 payload Fallback
+        let confirmedOverrides = await extractGistFileContent(savedFile);
 
         if (!confirmedOverrides) {
           try {

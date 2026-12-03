@@ -193,9 +193,9 @@ export async function run() {
     assert(fs.existsSync(SCHEDULES_FILE), 'schedules.json 파일이 존재해야 합니다.');
     const schedData = JSON.parse(fs.readFileSync(SCHEDULES_FILE, 'utf8'));
     const items = schedData.items || [];
-
-    const kiwoomItem = items.find(i => i.id === 'mnet_67f75b736bf606620a6202fe');
-    assert(Boolean(kiwoomItem), '배포본에 키움 시구 일정이 포함되어야 함');
+    // 키움 시구 일정: mnet_67f75b736bf606620a6202fe 단독 또는 blip_795094로 클러스터링 합성되어 속성(고척 스카이돔, 행사)이 온전히 수화 반영됨
+    const kiwoomItem = items.find(i => i.id === 'mnet_67f75b736bf606620a6202fe' || (Array.isArray(i.linkedScheduleIds) && i.linkedScheduleIds.includes('mnet_67f75b736bf606620a6202fe')));
+    assert(Boolean(kiwoomItem), '배포본에 키움 시구 일정(대표 또는 연관 합성)이 포함되어야 함');
     assert.strictEqual(kiwoomItem.location, '고척 스카이돔', '배포본 키움 시구 장소가 고척 스카이돔이어야 함');
     assert.strictEqual(kiwoomItem.typeText, '행사', '배포본 키움 시구 typeText가 행사여야 함');
 
