@@ -2,20 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TestRunner, assert } from '../test-helper.js';
+import {
+  extractGistFileContent,
+  preserveDeletedLinkedScheduleIds,
+  normalizeLinkedScheduleIds
+} from '../../docs/shared/schedule-core.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '../..');
 const OPS_JS_PATH = path.join(ROOT_DIR, 'docs/ops.js');
-
-function loadOpsFunction(opsCode, signatureRegex, fnName) {
-  const fnMatch = opsCode.match(signatureRegex);
-  assert(fnMatch, `ops.js 내 ${fnName} 소스가 추출되어야 합니다.`);
-  return new Function(`
-    ${fnMatch[0]}
-    return ${fnName};
-  `)();
-}
 
 export async function run() {
   const runner = new TestRunner('Ops Portal - Gist Truncation Fallback & Deleted Link Preservation');
@@ -23,23 +19,21 @@ export async function run() {
 
   const opsCode = fs.readFileSync(OPS_JS_PATH, 'utf8');
 
-  runner.test('ops.js 파일 내 extractGistFileContent 및 preserveDeletedLinkedScheduleIds 선언 확인', () => {
+  runner.test('ops.js 파일 내 공유 코어 extractGistFileContent 및 preserveDeletedLinkedScheduleIds import 확인', () => {
     assert(
-      opsCode.includes('async function extractGistFileContent('),
-      'ops.js 내 extractGistFileContent 전용 헬퍼 함수가 선언되어야 합니다.'
+      opsCode.includes("from './shared/schedule-core.js'") &&
+      opsCode.includes('extractGistFileContent') &&
+      !opsCode.includes('async function extractGistFileContent('),
+      'ops.js는 중복 정의 대신 ./shared/schedule-core.js에서 extractGistFileContent를 import 해야 합니다.'
     );
     assert(
-      opsCode.includes('function preserveDeletedLinkedScheduleIds('),
-      'ops.js 내 preserveDeletedLinkedScheduleIds 헬퍼 함수가 선언되어야 합니다.'
+      opsCode.includes('preserveDeletedLinkedScheduleIds') &&
+      !opsCode.includes('function preserveDeletedLinkedScheduleIds('),
+      'ops.js는 중복 정의 대신 ./shared/schedule-core.js에서 preserveDeletedLinkedScheduleIds를 import 해야 합니다.'
     );
   });
 
-  runner.test('extractGistFileContent: truncated=true 및 파싱 불가 content 시 raw_url 호출 및 JSON 복원 검증', async () => {
-    const extractGistFileContentFn = loadOpsFunction(
-      opsCode,
-      /async function extractGistFileContent\([\s\S]*?^    \}/m,
-      'extractGistFileContent'
-    );
+  await runner.testAsync('extractGistFileContent: truncated=true 및 파싱 불가 content 시 raw_url 호출 및 JSON 복원 검증', async () => {
 
     const mockFileObj = {
       size: 156393,
@@ -62,7 +56,7 @@ export async function run() {
       };
     };
 
-    const result = await extractGistFileContentFn(mockFileObj, mockFetch);
+    const result = await extractGistFileContent(mockFileObj, mockFetch);
     assert(result, '결과가 null이 아니어야 합니다.');
     assert(
       fetchedUrl && fetchedUrl.startsWith('https://gist.githubusercontent.com/raw/schedule-overrides.json'),
@@ -74,12 +68,7 @@ export async function run() {
     );
   });
 
-  runner.test('extractGistFileContent: truncated=false 및 유효 content 시 불필요한 raw_url 호출 방지 검증', async () => {
-    const extractGistFileContentFn = loadOpsFunction(
-      opsCode,
-      /async function extractGistFileContent\([\s\S]*?^    \}/m,
-      'extractGistFileContent'
-    );
+  await runner.testAsync('extractGistFileContent: truncated=false 및 유효 content 시 불필요한 raw_url 호출 방지 검증', async () => {
 
     const mockFileObj = {
       size: 400,
@@ -94,24 +83,18 @@ export async function run() {
       return { ok: true, json: async () => ({}) };
     };
 
-    const result = await extractGistFileContentFn(mockFileObj, mockFetch);
+    const result = await extractGistFileContent(mockFileObj, mockFetch);
     assert(fetchCalled === false, 'truncated=false이고 유효한 content일 때는 raw_url fetch를 호출하지 않아야 합니다.');
     assert(result.count === 42, '인라인 content 파싱이 정상이어야 합니다.');
   });
 
   runner.test('preserveDeletedLinkedScheduleIds: 비삭제 일정이 삭제 일정을 링크할 때 삭제 일정 링크 대칭 보존 (비대칭 0건)', () => {
-    const preserveDeletedFn = loadOpsFunction(
-      opsCode,
-      /function preserveDeletedLinkedScheduleIds\([\s\S]*?^    \}/m,
-      'preserveDeletedLinkedScheduleIds'
-    );
-
     const sourceOverrides = {
       blip_1104762: { linkedScheduleIds: ['mnet_6a48cd9b2abffc033aa33c90'] },
       mnet_6a48cd9b2abffc033aa33c90: { isDeleted: true }
     };
 
-    preserveDeletedFn(sourceOverrides, {}, null, new Map());
+    preserveDeletedLinkedScheduleIds(sourceOverrides, {}, null, new Map());
 
     const deletedLinks = sourceOverrides.mnet_6a48cd9b2abffc033aa33c90.linkedScheduleIds || [];
     assert(
@@ -121,12 +104,6 @@ export async function run() {
   });
 
   runner.test('preserveDeletedLinkedScheduleIds: 비삭제 일정의 명시적 언링크([]) 시 삭제 일정의 원격 잔존 링크 제거', () => {
-    const preserveDeletedFn = loadOpsFunction(
-      opsCode,
-      /function preserveDeletedLinkedScheduleIds\([\s\S]*?^    \}/m,
-      'preserveDeletedLinkedScheduleIds'
-    );
-
     const sourceOverrides = {
       blip_1104762: { title: '수정됨', linkedScheduleIds: [] },
       mnet_6a48cd9b2abffc033aa33c90: { isDeleted: true }
@@ -140,7 +117,7 @@ export async function run() {
       ['mnet_6a48cd9b2abffc033aa33c90', ['blip_1104762']]
     ]);
 
-    preserveDeletedFn(sourceOverrides, {}, remoteOverrides, preDeleteLinksMap);
+    preserveDeletedLinkedScheduleIds(sourceOverrides, {}, remoteOverrides, preDeleteLinksMap);
 
     assert(
       sourceOverrides.mnet_6a48cd9b2abffc033aa33c90.linkedScheduleIds === undefined,
@@ -149,12 +126,6 @@ export async function run() {
   });
 
   runner.test('preserveDeletedLinkedScheduleIds: computePureDiff === null로 호스트가 sourceOverrides에서 빠져도 liveActiveHostLinks로 언링크 유령 링크 제거', () => {
-    const preserveDeletedFn = loadOpsFunction(
-      opsCode,
-      /function preserveDeletedLinkedScheduleIds\([\s\S]*?^    \}/m,
-      'preserveDeletedLinkedScheduleIds'
-    );
-
     // blip_1104762는 computePureDiff === null로 sourceOverrides에 미포함,
     // blip_1112328은 title만 수정되어 linkedScheduleIds === undefined 상태
     const sourceOverrides = {
@@ -174,7 +145,7 @@ export async function run() {
       ['blip_1112328', []]
     ]);
 
-    preserveDeletedFn(sourceOverrides, {}, remoteOverrides, new Map(), liveActiveHostLinks);
+    preserveDeletedLinkedScheduleIds(sourceOverrides, {}, remoteOverrides, new Map(), liveActiveHostLinks);
 
     const links = sourceOverrides.mnet_6a48cd9b2abffc033aa33c90.linkedScheduleIds || [];
     assert(
@@ -188,24 +159,17 @@ export async function run() {
   });
 
   runner.test('preserveDeletedLinkedScheduleIds & parseOverridesV2IntoMemory: 비표준 키 차단 및 오프라인 deletedLinks 보존 검증', () => {
-    const preserveDeletedFn = loadOpsFunction(
-      opsCode,
-      /function preserveDeletedLinkedScheduleIds\([\s\S]*?^    \}/m,
-      'preserveDeletedLinkedScheduleIds'
-    );
-    const normMatch = opsCode.match(/function normalizeLinkedScheduleIds\(ids\)[\s\S]*?^    \}/m);
     const parseMatch = opsCode.match(/function parseOverridesV2IntoMemory\(overridesJson\)[\s\S]*?^    \}/m);
-    assert(normMatch && parseMatch, 'normalizeLinkedScheduleIds 및 parseOverridesV2IntoMemory 추출 가능해야 합니다.');
+    assert(parseMatch, 'parseOverridesV2IntoMemory 추출 가능해야 합니다.');
 
-    const parseOverridesFn = new Function(`
+    const parseOverridesFn = new Function('normalizeLinkedScheduleIds', `
       let currentFilterRules = {};
       function getScheduleKey() { return ''; }
       function resolveModifiedChain(m) { return m || {}; }
       function isValidScheduleItem(i) { return Boolean(i && i.id); }
-      ${normMatch[0]}
       ${parseMatch[0]}
       return parseOverridesV2IntoMemory;
-    `)();
+    `)(normalizeLinkedScheduleIds);
 
     const parsed = parseOverridesFn({
       version: '2.0.0',
@@ -219,8 +183,8 @@ export async function run() {
 
     const savedDeletedLinks = parsed.deletedLinks['mnet_6a48cd9b2abffc033aa33c90'] || [];
     assert(
-      savedDeletedLinks.length === 2 && savedDeletedLinks.includes('blip_1104762'),
-      '오프라인 대비 deletedLinks에는 비표준 키(mod_*, 가상키)가 제거된 Canonical ID만 남아야 합니다.'
+      savedDeletedLinks.length === 1 && savedDeletedLinks[0] === 'blip_1104762',
+      '오프라인 대비 deletedLinks에는 비표준 키(mod_*, 가상키)와 자기참조 ID가 제거된 Canonical ID만 남아야 합니다.'
     );
 
     const sourceOverrides = {
@@ -230,7 +194,7 @@ export async function run() {
       ['mnet_6a48cd9b2abffc033aa33c90', ['mod_legacy_key', '2026-01-01_제목', '  blip_1104762  ', 'mnet_6a48cd9b2abffc033aa33c90']]
     ]);
 
-    preserveDeletedFn(sourceOverrides, {}, null, preDeleteLinksMap);
+    preserveDeletedLinkedScheduleIds(sourceOverrides, {}, null, preDeleteLinksMap);
 
     const finalLinks = sourceOverrides.mnet_6a48cd9b2abffc033aa33c90.linkedScheduleIds || [];
     assert(

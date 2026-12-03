@@ -5,6 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { TestRunner, assert } from '../test-helper.js';
+import { computePureDiff } from '../../docs/shared/schedule-core.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -72,9 +73,16 @@ export async function run() {
   });
 
   runner.test('Diff Preservation: computePureDiff에서 linkedScheduleIds 단독 변경 및 연결 보존 검증', () => {
-    const diffFuncSection = opsHtml.slice(opsHtml.indexOf('function computePureDiff('));
-    const funcBody = diffFuncSection.slice(0, diffFuncSection.indexOf('function getMemberAttendeeBadgesHTML'));
-    assert(funcBody.includes('linkedScheduleIds'), 'computePureDiff 내에 linkedScheduleIds 보존 비교 로직이 반드시 포함되어야 합니다.');
+    assert(
+      opsHtml.includes("from './shared/schedule-core.js'") && opsHtml.includes('computePureDiff'),
+      'ops.js는 ./shared/schedule-core.js에서 computePureDiff를 import 해야 합니다.'
+    );
+    const diff = computePureDiff(
+      { id: 'mnet_1', title: 'A' },
+      { id: 'mnet_1', title: 'A', linkedScheduleIds: ['blip_1'] }
+    );
+    assert(diff && Array.isArray(diff.linkedScheduleIds) && diff.linkedScheduleIds.includes('blip_1'),
+      'computePureDiff 내에 linkedScheduleIds 보존 비교 로직이 반드시 동작해야 합니다.');
   });
 
   runner.test('Custom Schedules: customSchedules 병합 시 c.id 최우선 식별키 사용 (C-3, D-2)', () => {
@@ -271,59 +279,7 @@ export async function run() {
   });
 
   runner.test('SSOT 1:1 Diff Simulation: 제목만 수정하거나 링크만 수정해도 linkedScheduleIds와 수정 필드가 온전히 diff로 보존되는지 검증', () => {
-    // ops.js의 computePureDiff 순수 로직 시뮬레이션
-    function computePureDiff(baseItem, editedItem) {
-      if (!editedItem) return null;
-      if (editedItem.isDeleted) return { isDeleted: true };
-
-      const diff = {};
-      let hasDiff = false;
-      const compareFields = [
-        'title', 'startTime', 'endTime', 'isAllday', 'typeId', 'typeText',
-        'channel', 'location', 'url', 'thumbnail', 'isOfficialYoutube', 'message',
-        'isPrimary'
-      ];
-
-      for (const field of compareFields) {
-        const editVal = editedItem[field];
-        const baseVal = baseItem ? baseItem[field] : undefined;
-        if (editVal === undefined || editVal === null) continue;
-
-        if (field === 'isPrimary') {
-          const editPrimary = Boolean(editVal);
-          const basePrimary = Boolean(baseVal);
-          if (editPrimary !== basePrimary) {
-            diff.isPrimary = editPrimary;
-            hasDiff = true;
-          }
-          continue;
-        }
-
-        const isBaseEmpty = baseVal === undefined || baseVal === null || baseVal === '' || baseVal === false;
-        const isEditEmpty = editVal === '' || editVal === false;
-        if (isBaseEmpty && isEditEmpty) continue;
-
-        if (JSON.stringify(editVal) !== JSON.stringify(baseVal)) {
-          diff[field] = editVal;
-          hasDiff = true;
-        }
-      }
-
-      if (editedItem.linkedScheduleIds !== undefined) {
-        const editLinked = Array.isArray(editedItem.linkedScheduleIds) ? editedItem.linkedScheduleIds : [];
-        const baseLinked = (baseItem && Array.isArray(baseItem.linkedScheduleIds)) ? baseItem.linkedScheduleIds : [];
-        const s1 = [...editLinked].sort();
-        const s2 = [...baseLinked].sort();
-        if (JSON.stringify(s1) !== JSON.stringify(s2) || (editLinked.length === 0 && baseLinked.length > 0)) {
-          diff.linkedScheduleIds = [...editLinked];
-          hasDiff = true;
-        }
-      }
-
-      return hasDiff ? diff : null;
-    }
-
-    // 마스터 원본
+    // 마스터 원본 (docs/shared/schedule-core.js SSOT computePureDiff 직접 실행)
     const rawMaster = {
       id: 'blip_1113040',
       title: '<2026 대전 동구동락 축제>',

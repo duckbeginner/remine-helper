@@ -17,6 +17,7 @@ import {
   normalizeLinkedScheduleIds,
   isShortsSchedule
 } from '../../scripts/data-hub/collectors/schedule.js';
+import { computePureDiff } from '../../docs/shared/schedule-core.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,13 +32,7 @@ export async function run() {
   const opsCode = fs.readFileSync(OPS_JS_PATH, 'utf8');
   const hubScheduleCode = fs.readFileSync(HUB_SCHEDULE_JS_PATH, 'utf8');
 
-  // ops.js 내 computePureDiff 실제 프로덕션 함수 런타임 추출 평가
-  const diffMatch = opsCode.match(/function computePureDiff\([\s\S]*?^    \}/m);
-  assert(diffMatch, 'ops.js 내 computePureDiff 소스가 추출되어야 합니다.');
-  const computePureDiff = new Function(`
-    ${diffMatch[0]}
-    return computePureDiff;
-  `)();
+  // computePureDiff는 docs/shared/schedule-core.js SSOT에서 직접 import하여 실행
 
   // =========================================================================
   // [Unit 1] Canonical ID 단일 체계 & 가상키 전면 차단 (Identity & Zero-Virtual-Key)
@@ -303,28 +298,35 @@ export async function run() {
     assert.strictEqual(primary.id, 'blip_1', 'isPrimary: true(blip)가 소스 순위보다 최우선 선출되어야 합니다.');
   });
 
-  runner.test('Unit 5-2: isPrimary 부재 시 수정한 일정(_isModified) 차순위 선출 (프로덕션 사양)', () => {
-    const itemA = { id: 'blip_1', source: 'blip', _isModified: false };
-    const itemB = { id: 'mnet_1', source: 'mnet', _isModified: true };
+  runner.test('Unit 5-2: isPrimary 부재 시 _isModified가 출처 우선순위(mnet > blip)를 역전하지 않음 (명세 v2.0)', () => {
+    const itemA = { id: 'blip_1', source: 'blip', _isModified: true };
+    const itemB = { id: 'mnet_1', source: 'mnet', _isModified: false };
     const cluster = [itemA, itemB];
 
     const primary = determineClusterPrimary(cluster);
-    assert.strictEqual(primary.id, 'mnet_1', '수정된 일정(_isModified: true)이 우선 선출되어야 합니다.');
+    assert.strictEqual(primary.id, 'mnet_1', '명세 v2.0에 따라 _isModified 여부와 무관하게 mnet이 blip보다 우선 선출되어야 합니다.');
   });
 
-  runner.test('Unit 5-3: 소스 우선순위 blip(30점) > mnet(20점) > 기타(10점) 및 세부정보 점수 검증 (프로덕션 일치)', () => {
-    const itemBlip = { id: 'blip_1', source: 'blip', title: '블립 기본' };
-    const itemMnet = { id: 'mnet_1', source: 'mnet', title: '엠넷 기본' };
-    const itemYt = { id: 'yt_1', source: 'youtube', title: '유튜브 기본' };
+  runner.test('Unit 5-3: 출처 순위(custom > mnet > youtube > blip), 시간 구체성(timed > isAllday), ID tie-break 검증', () => {
+    const itemCustom = { id: 'custom_1', source: 'custom', _isCustom: true, title: '커스텀' };
+    const itemMnet = { id: 'mnet_1', source: 'mnet', title: '엠넷 기본', isAllday: true };
+    const itemYt = { id: 'yt_1', source: 'youtube', title: '유튜브 기본', isAllday: false };
+    const itemBlip = { id: 'blip_1', source: 'blip', title: '블립', isAllday: false, channel: 'KBS', location: '서울' };
 
-    // 1) 동등 세부정보일 때: blip(30) > mnet(20)
-    assert.strictEqual(determineClusterPrimary([itemBlip, itemMnet]).id, 'blip_1', '프로덕션 사양에 따라 blip이 mnet보다 우선 선출되어야 합니다.');
-    // 2) mnet(20) > youtube(10)
-    assert.strictEqual(determineClusterPrimary([itemMnet, itemYt]).id, 'mnet_1', '프로덕션 사양에 따라 mnet이 youtube보다 우선 선출되어야 합니다.');
-    // 3) 세부 정보(channel, location 등)가 충실한 경우 mnet이 blip을 역전할 수 있음 (detailScore 가중치)
-    const richMnet = { id: 'mnet_rich', source: 'mnet', channel: 'Mnet', location: 'CJ ENM', starAttendees: [{ name: '원이' }] }; // 20 + 5 + 5 + 4 = 34점
-    const plainBlip = { id: 'blip_plain', source: 'blip' }; // 30점
-    assert.strictEqual(determineClusterPrimary([richMnet, plainBlip]).id, 'mnet_rich', '세부 정보 충실도 점수(detailScore)가 소스 점수를 보완하여 대표를 선출해야 합니다.');
+    // 1) custom > mnet > youtube > blip
+    assert.strictEqual(determineClusterPrimary([itemBlip, itemMnet, itemCustom]).id, 'custom_1', 'custom이 최우선 출처여야 합니다.');
+    assert.strictEqual(determineClusterPrimary([itemBlip, itemYt, itemMnet]).id, 'mnet_1', 'mnet이 youtube/blip보다 우선 선출되어야 합니다.');
+    assert.strictEqual(determineClusterPrimary([itemBlip, itemYt]).id, 'yt_1', 'youtube가 blip보다 우선 선출되어야 합니다.');
+
+    // 2) 동일 출처 내 시간 구체성(timed > isAllday) 및 ID localeCompare tie-break
+    const mnetTimed = { id: 'mnet_z', source: 'mnet', isAllday: false };
+    const mnetAllDay = { id: 'mnet_a', source: 'mnet', isAllday: true };
+    assert.strictEqual(determineClusterPrimary([mnetAllDay, mnetTimed]).id, 'mnet_z', '동일 출처에서는 구체 시간(timed)이 종일(isAllday)보다 우선해야 합니다.');
+    assert.strictEqual(
+      determineClusterPrimary([{ id: 'mnet_b', source: 'mnet' }, { id: 'mnet_a', source: 'mnet' }]).id,
+      'mnet_a',
+      '동률 시 ID localeCompare 순으로 선출되어야 합니다.'
+    );
   });
 
   runner.test('Unit 5-4: renderedPrimaryKeys 중복 렌더링 방어 가드 정적 검증', () => {

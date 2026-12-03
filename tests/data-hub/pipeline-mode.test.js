@@ -72,7 +72,7 @@ export async function run() {
 
     // activeItems (확장 배포용) 검증
     const activeIds = result.map(it => it.id);
-    assert(activeIds.includes('blip_music_show'), '음악방송(Mnet+Blip 합성본)은 activeItems에 즉시 포함되어야 함');
+    assert(activeIds.includes('mnet_music_show'), '음악방송(Mnet+Blip 합성본, mnet > blip)은 activeItems에 즉시 포함되어야 함');
     assert(activeIds.includes('mnet_univ_festival'), '대학 축제는 activeItems에 즉시 포함되어야 함');
     assert(!activeIds.includes('blip_vote_item'), '투표는 activeItems에서 제외되어야 함');
     assert(!activeIds.includes('blip_popup_notice'), '미수정 안내 공지는 activeItems에서 제외되어야 함');
@@ -140,7 +140,7 @@ export async function run() {
 
     // activeItems 검증:
     const activeIds = result.map(it => it.id);
-    assert(activeIds.includes('blip_music_show'), '승인된 음악방송은 activeItems에 포함되어야 함');
+    assert(activeIds.includes('mnet_music_show'), '승인된 음악방송(mnet > blip 합성 대표)은 activeItems에 포함되어야 함');
     assert(activeIds.includes('custom_urgent'), '커스텀 일정은 검수 모드여도 activeItems에 포함되어야 함');
     assert(!activeIds.includes('mnet_univ_festival'), '미승인된 대학축제는 review 모드에서 activeItems에 배포되지 않아야 함 (보류)');
 
@@ -157,14 +157,14 @@ export async function run() {
     const overrides = {
       pipelineConfig: {
         mode: 'review',
-        approvedScheduleIds: ['mnet_music_show'] // 서브 ID 1개만 승인
+        approvedScheduleIds: ['blip_music_show'] // 서브 ID(blip) 1개만 승인
       }
     };
 
     const result = mergeSchedulesV2(mockRawSchedules, overrides);
     assert.strictEqual(result.length, 1, '승인된 음악방송 1건만 배포되어야 함');
     const synthesized = result[0];
-    assert.strictEqual(synthesized.id, 'blip_music_show', '대표 ID로 단일 배포되어야 함');
+    assert.strictEqual(synthesized.id, 'mnet_music_show', '대표 ID(mnet > blip)로 단일 배포되어야 함');
     assert(Array.isArray(synthesized.starAttendees) && synthesized.starAttendees.length === 2, '서브 일정(blip)의 starAttendees가 누락 없이 합성되어야 함');
   });
 

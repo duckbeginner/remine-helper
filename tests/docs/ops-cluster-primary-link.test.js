@@ -5,7 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { TestRunner, assert } from '../test-helper.js';
-import { determineClusterPrimary } from '../../scripts/data-hub/collectors/schedule.js';
+import { determineClusterPrimary, buildScheduleClusterTransitive } from '../../docs/shared/schedule-core.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,10 +21,12 @@ export async function run() {
   // ─────────────────────────────────────────────────────────────
   // 1. 소스 코드 내 방어 로직 존재 검증
   // ─────────────────────────────────────────────────────────────
-  runner.test('Transitive Clustering Implementation: buildScheduleClusterTransitive 또는 동등한 BFS 탐색 존재 확인', () => {
+  runner.test('Transitive Clustering Implementation: 공유 코어에서 buildScheduleClusterTransitive import 및 호출 확인', () => {
     assert(
-      opsJs.includes('buildScheduleClusterTransitive') || opsJs.includes('buildScheduleCluster'),
-      'docs/ops.js에 전이적 클러스터 수집 함수가 선언되어 있어야 합니다.'
+      opsJs.includes("from './shared/schedule-core.js'") &&
+      opsJs.includes('buildScheduleClusterTransitive(') &&
+      !opsJs.includes('function buildScheduleClusterTransitive('),
+      'docs/ops.js는 중복 정의 대신 ./shared/schedule-core.js에서 buildScheduleClusterTransitive를 import 해 호출해야 합니다.'
     );
   });
 
@@ -46,57 +48,6 @@ export async function run() {
   // 2. BFS 전이적 클러스터링 (Transitive Closure) 알고리즘 단위 검증
   // ─────────────────────────────────────────────────────────────
   runner.test('Transitive Closure: A<->B, A<->C 구조에서 어느 노드에서 시작해도 [A, B, C] 전체를 단일 클러스터로 수집해야 함', () => {
-    // ops.js에 도입할 함수 규격과 동일한 순수 알고리즘 검증
-    function getScheduleKey(item) {
-      return item.id || item._originKey;
-    }
-
-    function buildScheduleClusterTransitive(startItem, allList) {
-      if (!startItem) return [];
-      const cluster = [];
-      const visitedKeys = new Set();
-      const queue = [startItem];
-
-      const startKey = startItem.id || startItem._originKey || getScheduleKey(startItem);
-      if (startKey) visitedKeys.add(startKey);
-
-      while (queue.length > 0) {
-        const cur = queue.shift();
-        cluster.push(cur);
-
-        const curId = cur.id;
-        const curKey = cur._originKey || getScheduleKey(cur);
-
-        // 1. 순방향 링크 탐색: cur.linkedScheduleIds 에 정의된 대상들
-        const linkedIds = Array.isArray(cur.linkedScheduleIds) ? cur.linkedScheduleIds : [];
-        linkedIds.forEach(tId => {
-          if (!tId) return;
-          const matched = allList.find(cand => {
-            return (cand.id && cand.id === tId) || cand._originKey === tId || getScheduleKey(cand) === tId;
-          });
-          if (matched) {
-            const mKey = matched.id || matched._originKey || getScheduleKey(matched);
-            if (mKey && !visitedKeys.has(mKey)) {
-              visitedKeys.add(mKey);
-              queue.push(matched);
-            }
-          }
-        });
-
-        // 2. 역방향 링크 탐색: 다른 일정 중 curId 또는 curKey 를 링크하고 있는 대상들
-        allList.forEach(cand => {
-          const mKey = cand.id || cand._originKey || getScheduleKey(cand);
-          if (mKey && visitedKeys.has(mKey)) return;
-          const cLinked = Array.isArray(cand.linkedScheduleIds) ? cand.linkedScheduleIds : [];
-          if ((curId && cLinked.includes(curId)) || (curKey && cLinked.includes(curKey))) {
-            visitedKeys.add(mKey);
-            queue.push(cand);
-          }
-        });
-      }
-
-      return cluster;
-    }
 
     const itemA = { id: 'mnet_primary', title: '대표 일정 A', isPrimary: true, linkedScheduleIds: ['blip_sub1', 'blip_sub2'] };
     const itemB = { id: 'blip_sub1', title: '서브 일정 B', linkedScheduleIds: ['mnet_primary'] };
@@ -159,40 +110,8 @@ export async function run() {
         const key = item.id || item._originKey;
         if (key && renderedGlobalScheduleIds.has(key)) return;
 
-        // BFS 전이적 클러스터링
-        const cluster = [];
-        const visitedKeys = new Set();
-        const queue = [item];
-        if (key) visitedKeys.add(key);
-
-        while (queue.length > 0) {
-          const cur = queue.shift();
-          cluster.push(cur);
-          const cId = cur.id;
-          const cKey = cur.id || cur._originKey;
-
-          const linked = Array.isArray(cur.linkedScheduleIds) ? cur.linkedScheduleIds : [];
-          linked.forEach(tId => {
-            const m = allList.find(c => c.id === tId || c._originKey === tId);
-            if (m) {
-              const mKey = m.id || m._originKey;
-              if (mKey && !visitedKeys.has(mKey)) {
-                visitedKeys.add(mKey);
-                queue.push(m);
-              }
-            }
-          });
-
-          allList.forEach(cand => {
-            const candKey = cand.id || cand._originKey;
-            if (candKey && visitedKeys.has(candKey)) return;
-            const cLinked = Array.isArray(cand.linkedScheduleIds) ? cand.linkedScheduleIds : [];
-            if ((cId && cLinked.includes(cId)) || (cKey && cLinked.includes(cKey))) {
-              visitedKeys.add(candKey);
-              queue.push(cand);
-            }
-          });
-        }
+        // 공유 코어(docs/shared/schedule-core.js) BFS 전이적 클러스터링 직접 호출
+        const cluster = buildScheduleClusterTransitive(item, allList);
 
         // 클러스터 멤버 전원 글로벌 집합에 등록
         cluster.forEach(c => {
@@ -233,48 +152,7 @@ export async function run() {
   // 4. 동일 날짜/동일 제목 타 출처 일정 클러스터링 검증 (NOL FESTIVAL, 동구동락)
   // ─────────────────────────────────────────────────────────────
   runner.test('Identical Date & Title Clustering: 날짜와 제목이 100% 동일한 blip/mnet 쌍도 가상키 간섭 없이 단일 클러스터로 합성되어야 함', () => {
-    function buildScheduleClusterPure(startItem, allList) {
-      if (!startItem) return [];
-      const cluster = [];
-      const visitedIds = new Set();
-      const queue = [startItem];
-
-      const getId = (x) => x.id || x._originKey;
-      const startId = getId(startItem);
-      if (startId) visitedIds.add(startId);
-
-      while (queue.length > 0) {
-        const cur = queue.shift();
-        if (!cluster.includes(cur)) cluster.push(cur);
-
-        const curId = getId(cur);
-        if (curId) visitedIds.add(curId);
-
-        const linked = Array.isArray(cur.linkedScheduleIds) ? cur.linkedScheduleIds : [];
-        linked.forEach(tId => {
-          if (!tId) return;
-          const m = allList.find(cand => cand.id === tId || cand._originKey === tId);
-          if (m) {
-            const mId = getId(m);
-            if (mId && !visitedIds.has(mId)) {
-              visitedIds.add(mId);
-              queue.push(m);
-            }
-          }
-        });
-
-        allList.forEach(cand => {
-          const candId = getId(cand);
-          if (candId && visitedIds.has(candId)) return;
-          const cLinked = Array.isArray(cand.linkedScheduleIds) ? cand.linkedScheduleIds : [];
-          if (curId && cLinked.includes(curId)) {
-            visitedIds.add(candId);
-            queue.push(cand);
-          }
-        });
-      }
-      return cluster;
-    }
+    const buildScheduleClusterPure = (startItem, allList) => buildScheduleClusterTransitive(startItem, allList);
 
     // 1) NOL FESTIVAL - 고양 (2026-10-17)
     const blipNol = {
@@ -344,15 +222,39 @@ export async function run() {
       'renderedPrimaryKeys 등록 시 빈 문자열/Falsy 키로 인한 연쇄 누락 방지 가드가 존재해야 합니다.');
   });
 
-  runner.test('Audit Hardening: determineClusterPrimary Deterministic Sort (DEFECT-02)', () => {
-    // determineClusterPrimary 본문 추출
-    const dpStart = opsJs.indexOf('function determineClusterPrimary(');
-    const dpEnd = opsJs.indexOf('function renderScheduleGroupsHTML(', dpStart);
-    const dpBody = opsJs.slice(dpStart, dpEnd > 0 ? dpEnd : dpStart + 2000);
+  runner.test('Audit Hardening: determineClusterPrimary Deterministic Sort & SSOT Import (DEFECT-02)', () => {
+    assert(
+      opsJs.includes("from './shared/schedule-core.js'") &&
+      opsJs.includes('determineClusterPrimary') &&
+      !opsJs.includes('function determineClusterPrimary('),
+      'docs/ops.js는 ./shared/schedule-core.js에서 determineClusterPrimary를 단일 진실 원천으로 import 해야 합니다.'
+    );
 
-    assert(dpBody.includes('explicitList.sort('), 'isPrimary 후보 복수 시 ID 기반 결정론적 정렬이 수행되어야 합니다.');
-    assert(dpBody.includes('customList.sort('), '_isCustom 후보 복수 시 ID 기반 결정론적 정렬이 수행되어야 합니다.');
-    assert(dpBody.includes('modifiedList.sort('), '_isModified 후보 복수 시 ID 기반 결정론적 정렬이 수행되어야 합니다.');
+    // 복수 isPrimary / custom 동률 후보에 대한 결정론적 ID 정렬 검증
+    assert.strictEqual(
+      determineClusterPrimary([
+        { id: 'blip_2', source: 'blip', isPrimary: true },
+        { id: 'blip_1', source: 'blip', isPrimary: true }
+      ]).id,
+      'blip_1',
+      'isPrimary 후보 복수 시 ID 기반 결정론적 정렬이 수행되어야 합니다.'
+    );
+    assert.strictEqual(
+      determineClusterPrimary([
+        { id: 'custom_2', _isCustom: true },
+        { id: 'custom_1', _isCustom: true }
+      ]).id,
+      'custom_1',
+      '_isCustom 후보 복수 시 ID 기반 결정론적 정렬이 수행되어야 합니다.'
+    );
+    assert.strictEqual(
+      determineClusterPrimary([
+        { id: 'blip_mod', source: 'blip', _isModified: true },
+        { id: 'mnet_1', source: 'mnet' }
+      ]).id,
+      'mnet_1',
+      '명세 v2.0 기준 _isModified와 무관하게 mnet이 blip보다 우선 선출되어야 합니다.'
+    );
   });
 
   runner.test('Audit Hardening: Gist sourceOverrides Sanitization & Inbound Schema Validation (DEFECT-03, 04)', () => {

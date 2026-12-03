@@ -2,12 +2,53 @@
 // Playwright 기반 Ops 포털 종합 E2E 검증 (기존 8개 낱개 E2E 통합: CRUD, 라이프사이클, 모바일 뷰포트)
 
 import { test, expect } from '@playwright/test';
+import http from 'http';
+import fs from 'fs';
 import path from 'path';
 
-const opsPagePath = path.resolve(process.cwd(), 'docs', 'ops-m7k2x9.html');
-const opsPageUrl = `file://${opsPagePath}`;
+const docsDir = path.resolve(process.cwd(), 'docs');
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.webmanifest': 'application/manifest+json; charset=utf-8'
+};
+
+let server;
+let opsPageUrl = '';
 
 test.describe('Ops Portal - Comprehensive E2E Test Suite', () => {
+  test.beforeAll(async () => {
+    server = http.createServer((req, res) => {
+      const reqPath = (req.url || '/').split('?')[0];
+      const safeRel = path.normalize(reqPath).replace(/^(\.\.[/\\])+/, '').replace(/^[/\\]+/, '');
+      let filePath = path.join(docsDir, safeRel || 'ops-m7k2x9.html');
+      if (!filePath.startsWith(docsDir) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        res.writeHead(404);
+        res.end('Not Found');
+        return;
+      }
+      const ext = path.extname(filePath).toLowerCase();
+      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+      fs.createReadStream(filePath).pipe(res);
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    opsPageUrl = `http://127.0.0.1:${addr.port}/ops-m7k2x9.html`;
+  });
+
+  test.afterAll(async () => {
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
 
   test.beforeEach(async ({ page }) => {
     await page.goto(opsPageUrl);

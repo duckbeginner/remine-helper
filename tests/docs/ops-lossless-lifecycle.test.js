@@ -5,6 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { TestRunner, assert } from '../test-helper.js';
+import { computePureDiff } from '../../docs/shared/schedule-core.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -116,9 +117,10 @@ export async function run() {
       opsCode.includes('allAttendeeCbs.length > 0') && opsCode.includes('starAttendees = Array.from(attendeeCbs)'),
       '모달에 멤버 UI가 존재할 때 체크된 멤버가 없으면 빈 배열 []로 명시하여 해제를 전달해야 합니다.'
     );
+    const coreCode = fs.readFileSync(path.join(ROOT_DIR, 'docs/shared/schedule-core.js'), 'utf8');
     assert(
-      opsCode.includes('editedItem.starAttendees !== undefined'),
-      'computePureDiff에서 starAttendees !== undefined 검사를 수행하여 빈 배열 변경을 감지해야 합니다.'
+      coreCode.includes('editedItem.starAttendees !== undefined'),
+      '공유 코어 computePureDiff에서 starAttendees !== undefined 검사를 수행하여 빈 배열 변경을 감지해야 합니다.'
     );
     assert(
       opsCode.includes('isAttendeesSame') && opsCode.includes('isPrimarySame'),
@@ -153,13 +155,7 @@ export async function run() {
   // 7. [프로덕션 런타임 검증] computePureDiff 실제 함수 로직 실행 검증
   // ─────────────────────────────────────────────────────────────
   runner.test('Runtime Pure Diff: starAttendees 및 linkedScheduleIds 언링크(빈 배열) 차분 추출 검증', () => {
-    // ops.js에서 computePureDiff 함수 정의 추출하여 Function 생성자로 평가
-    const diffMatch = opsCode.match(/function computePureDiff\([\s\S]*?^    \}/m);
-    assert(diffMatch, 'ops.js 내 computePureDiff 소스가 추출되어야 합니다.');
-    const computePureDiffFn = new Function(`
-      ${diffMatch[0]}
-      return computePureDiff;
-    `)();
+    const computePureDiffFn = computePureDiff;
 
     // 1) 멤버 전체 해제 (starAttendees: [] 빈 배열 변경)
     const base1 = { id: 'test_1', starAttendees: [{ name: '원이' }] };
@@ -346,15 +342,23 @@ export async function run() {
   // ─────────────────────────────────────────────────────────────
   // 6. [SEC-01 & SEC-03 방어 검증] Pure Diff 링크 무조건 보존 & Canonical 접두사 가드
   // ─────────────────────────────────────────────────────────────
-  runner.test('SEC-01 & SEC-03 Guard: computePureDiff 링크 무조건 보존 및 mergedDeleted 접두사 가드 정적 검증', () => {
-    // 1) computePureDiff 함수 바디 추출
-    const diffMatch = opsCode.match(/function computePureDiff\(baseItem, editedItem\)[\s\S]*?^    \}/m);
-    assert(diffMatch, 'computePureDiff 함수가 존재해야 합니다.');
-    const diffBody = diffMatch[0];
-
+  runner.test('SEC-01 & SEC-03 Guard: computePureDiff 링크 무조건 보존 및 mergedDeleted 접두사 가드 정적/런타임 검증', () => {
     assert(
-      diffBody.includes('editLinked.length > 0'),
-      'computePureDiff에서 editLinked.length > 0일 때 무조건 diff에 보존하는 방어적 2중 안전망이 존재해야 합니다. (SEC-01)'
+      opsCode.includes("from './shared/schedule-core.js'") && opsCode.includes('computePureDiff'),
+      'ops.js는 ./shared/schedule-core.js에서 computePureDiff를 import 해야 합니다.'
+    );
+    const coreCode = fs.readFileSync(path.join(ROOT_DIR, 'docs/shared/schedule-core.js'), 'utf8');
+    assert(
+      coreCode.includes('editLinked.length > 0'),
+      '공유 코어 computePureDiff에서 editLinked.length > 0일 때 무조건 diff에 보존하는 방어적 2중 안전망이 존재해야 합니다. (SEC-01)'
+    );
+    const preserved = computePureDiff(
+      { id: 'mnet_1', title: '동일', linkedScheduleIds: ['blip_1'] },
+      { id: 'mnet_1', title: '동일', linkedScheduleIds: ['blip_1'] }
+    );
+    assert(
+      preserved && Array.isArray(preserved.linkedScheduleIds) && preserved.linkedScheduleIds.includes('blip_1'),
+      '동일 링크라도 editLinked.length > 0 안전망으로 diff에 보존되어야 합니다.'
     );
 
     // 2) mergedDeleted Canonical 접두사 가드 검증 (SEC-03)

@@ -9,7 +9,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 
-// 1. 신규 안전망 & 성능 벤치마크 테스트 스위트
+// 1. 핵심 안전망 & 성능 벤치마크 테스트 스위트
+import { run as runScheduleCoreTest } from './shared/schedule-core.test.js';
 import { run as runResilienceTest } from './client/resilience-edge-cases.test.js';
 import { run as runBenchmarkTest } from './performance/benchmark.test.js';
 import { run as runMigrationTest } from './cross/migration-data-json.test.js';
@@ -84,6 +85,7 @@ async function main() {
   console.log("==================================================");
 
   const safetySuites = [
+    runScheduleCoreTest,
     runResilienceTest,
     runBenchmarkTest,
     runMigrationTest

@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 
 import { CACHE_CONFIG, DEFAULT_EXCLUDE_KEYWORDS } from '../config.js';
 import { cleanUrl, cleanTextUrls } from '../utils/url-cleaner.js';
+import { determineClusterPrimary, synthesizeCluster, normalizeLinkedScheduleIds } from '../../../docs/shared/schedule-core.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -161,23 +162,6 @@ export function formatMediaUrl(mediaIdOrUrl) {
   return trimmed;
 }
 
-// linkedScheduleIds 내 비표준 키(mod_*, YYYY-MM-DD_*) 정제 및 24자리 hex mnet_ 강제 변환
-export function normalizeLinkedScheduleIds(linkedIds) {
-  if (!Array.isArray(linkedIds)) return undefined;
-  const normalized = [];
-  linkedIds.forEach(t => {
-    if (!t || typeof t !== 'string') return;
-    const trimmed = t.trim();
-    if (!trimmed) return;
-    // Canonical prefix만 허용
-    if (/^(blip_|mnet_|yt_|custom_)/.test(trimmed)) {
-      normalized.push(trimmed);
-    }
-  });
-  const deduped = Array.from(new Set(normalized));
-  return deduped.length > 0 ? deduped : undefined;
-}
-
 // 크롤링 대상 월 계산 (기본: 과거 1개월 ~ 미래 3개월 패스트트랙, isFull=true: 2024년~내년 말 전수)
 // UTC 러너 환경에서도 한국 시각(KST) 기준으로 월을 계산하여 매월 말일 9시간 시차 불일치 해소
 export function getMonthsToFetch(baseDate = new Date(), isFull = false) {
@@ -225,6 +209,7 @@ export function slimScheduleItem(item) {
   mediaIds = Array.from(new Set(mediaIds.filter(Boolean)));
 
   const canonicalId = getCanonicalScheduleId(item.source, item) || item.id || undefined;
+  const normalizedSlimLinks = normalizeLinkedScheduleIds(item.linkedScheduleIds, canonicalId);
 
   const slim = {
     id: canonicalId,
@@ -246,7 +231,7 @@ export function slimScheduleItem(item) {
     extField: isCustom
       ? undefined
       : ((item.extField && item.extField.key && item.extField.value) ? item.extField : undefined),
-    linkedScheduleIds: normalizeLinkedScheduleIds(item.linkedScheduleIds),
+    linkedScheduleIds: normalizedSlimLinks.length > 0 ? normalizedSlimLinks : undefined,
     // [참석 멤버 복원] starAttendees 보존
     starAttendees: (Array.isArray(item.starAttendees) && item.starAttendees.length > 0)
       ? item.starAttendees.map(a => ({
@@ -1301,45 +1286,8 @@ export function isShortsSchedule(item) {
   return false;
 }
 
-// [클러스터 대표 일정 선출 알고리즘] Ops 포털 및 데이터 허브 공통 통일 규칙
-export function determineClusterPrimary(cluster) {
-  if (!cluster || cluster.length === 0) return null;
-  if (cluster.length === 1) return cluster[0];
-
-  // 1순위: 관리자 명시 대표 지정 (isPrimary: true)
-  const explicit = cluster.find(c => c && c.isPrimary);
-  if (explicit) return explicit;
-
-  // 2순위: 수동 커스텀 등록 일정 (_isCustom)
-  const custom = cluster.find(c => c && c._isCustom);
-  if (custom) return custom;
-
-  // 3순위: 관리자 수정 일정 (_isModified)
-  const modified = cluster.find(c => c && c._isModified);
-  if (modified) return modified;
-
-  // 4순위: 소스 우선순위 (blip > mnet > 기타) 및 세부 정보 충실도
-  const sourceScore = (src) => src === 'blip' ? 30 : src === 'mnet' ? 20 : 10;
-  const detailScore = (item) => {
-    let s = 0;
-    if (item.channel) s += 5;
-    if (item.location) s += 5;
-    if (item.url) s += 3;
-    if (item.thumbnail) s += 3;
-    if (item.starAttendees && item.starAttendees.length > 0) s += 4;
-    return s;
-  };
-
-  const sorted = [...cluster].sort((a, b) => {
-    const scoreA = (sourceScore(a.source) || 0) + detailScore(a);
-    const scoreB = (sourceScore(b.source) || 0) + detailScore(b);
-    if (scoreB !== scoreA) return scoreB - scoreA;
-    // 5순위: 고유 ID 결정론적 정렬
-    return String(a.id || '').localeCompare(String(b.id || ''));
-  });
-
-  return sorted[0];
-}
+// [클러스터 대표 일정 선출 및 합성·링크 정규화] 공유 도메인 코어(docs/shared/schedule-core.js) 재노출
+export { determineClusterPrimary, synthesizeCluster, normalizeLinkedScheduleIds };
 
 // [Gist 보정 규칙 v2.0] 사용자가 Ops 포털에서 수정한 오버라이드(수정/삭제/추가) 규칙 및 2중 운영 모드(auto/review) 적용
 export function mergeSchedulesV2(rawItems, overridesV2) {
@@ -1475,7 +1423,7 @@ export function mergeSchedulesV2(rawItems, overridesV2) {
       baseItem.url = formatMediaUrl(baseItem.url);
     }
     if (baseItem.linkedScheduleIds) {
-      baseItem.linkedScheduleIds = normalizeLinkedScheduleIds(baseItem.linkedScheduleIds);
+      baseItem.linkedScheduleIds = normalizeLinkedScheduleIds(baseItem.linkedScheduleIds, baseItem.id);
     }
 
     if (ov) {
@@ -1659,51 +1607,11 @@ export function mergeSchedulesV2(rawItems, overridesV2) {
       });
     }
 
-    if (cluster.length === 1) {
-      finalResults.push(cluster[0]);
-      return;
+    // 1건 단독 클러스터를 포함해 모든 클러스터를 단일 경로로 합성·정제(역전 endTime/자기참조 링크 제거)
+    const synthetic = synthesizeCluster(cluster, { preserveLegacyExtField: true });
+    if (synthetic) {
+      finalResults.push(synthetic);
     }
-
-    // 대표 선출 규칙: determineClusterPrimary 알고리즘 통일
-    let primary = determineClusterPrimary(cluster);
-    const secondaries = cluster.filter(c => c.id !== primary.id);
-
-    // 필드별 합성: 대표가 빈 필드는 서브 공식 정보에서 채우고, 공식 메타데이터(멤버 등) 흡수
-    const synthetic = { ...primary };
-
-    secondaries.forEach(sec => {
-      if (sec.title && !primary._isModified && !primary._isCustom) {
-        synthetic.title = pickBestTitle(synthetic.title, sec.title);
-      }
-      if (!synthetic.url && sec.url) synthetic.url = sec.url;
-      if (!synthetic.location && sec.location) synthetic.location = sec.location;
-      if (!synthetic.channel && sec.channel) synthetic.channel = sec.channel;
-      if (!synthetic.message && sec.message) synthetic.message = sec.message;
-      if (!synthetic.typeText && sec.typeText) synthetic.typeText = sec.typeText;
-      if (sec.starAttendees && sec.starAttendees.length > 0) {
-        if (!synthetic.starAttendees || synthetic.starAttendees.length === 0) {
-          synthetic.starAttendees = [...sec.starAttendees];
-        } else {
-          const existNames = new Set(synthetic.starAttendees.map(a => (a.name || a.nickname || '').trim()).filter(Boolean));
-          const newOnes = sec.starAttendees.filter(a => {
-            const n = (a.name || a.nickname || '').trim();
-            return n && !existNames.has(n);
-          });
-          synthetic.starAttendees = [...synthetic.starAttendees, ...newOnes];
-        }
-      }
-      if (!synthetic.extField && sec.extField) synthetic.extField = sec.extField;
-    });
-
-    // 상호 등록: 연결된 모든 ID를 linkedScheduleIds에 상호 반영 (자기 자신 제외 및 순환 링크 방지)
-    const linkedIds = Array.from(new Set(cluster.flatMap(c => [c.id, ...(c.linkedScheduleIds || [])])))
-      .filter(id => id && id !== synthetic.id);
-    if (linkedIds.length > 0) {
-      synthetic.linkedScheduleIds = linkedIds;
-    } else {
-      delete synthetic.linkedScheduleIds;
-    }
-    finalResults.push(synthetic);
   });
 
   const addCount = Object.keys(customSchedules).length;

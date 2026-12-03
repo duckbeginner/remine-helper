@@ -108,9 +108,10 @@ export async function run() {
     const merged = mergeSchedulesV2(rawItems, {});
     assert.strictEqual(merged.length, 1, '2건이 1건으로 합성되어야 함');
     const item = merged[0];
+    assert.strictEqual(item.id, 'mnet_yt_01', '명세 v2.0 (mnet > blip) 기준 mnet_yt_01이 대표가 되어야 함');
     assert(item.url.includes('dQw4w9WgXcQ'));
-    assert(item.linkedScheduleIds.includes('mnet_yt_01'), '상대방 ID mnet_yt_01이 포함되어야 함');
-    assert(!item.linkedScheduleIds.includes('blip_yt_02'), '자기 자신 ID는 linkedScheduleIds에 포함되지 않아야 함 (ADR-0002)');
+    assert(item.linkedScheduleIds.includes('blip_yt_02'), '상대방 ID blip_yt_02가 포함되어야 함');
+    assert(!item.linkedScheduleIds.includes('mnet_yt_01'), '자기 자신 ID는 linkedScheduleIds에 포함되지 않아야 함 (ADR-0002)');
   });
 
   // ─────────────────────────────────────────────────────────────
@@ -202,6 +203,24 @@ export async function run() {
     assert(item.linkedScheduleIds.includes(otherId2), '상대방 ID가 linkedScheduleIds에 포함되어야 함');
     assert(!item.linkedScheduleIds.includes(item.id), '자기 자신 ID는 linkedScheduleIds에 포함되지 않아야 함 (ADR-0002)');
     assert.strictEqual(item.channel, '대학축제');
+  });
+
+  runner.test('mergeSchedulesV2: 단독(1건) 클러스터에서도 역전 endTime 및 자기참조 linkedScheduleIds 정제', () => {
+    const rawItems = [
+      {
+        id: 'blip_solo_01',
+        title: '단독 일정 정제 테스트',
+        startTime: '2026-12-05T09:00:00.000Z',
+        endTime: '2026-12-04T15:00:00.000Z',
+        source: 'blip',
+        linkedScheduleIds: ['blip_solo_01', 'mnet_ext_02']
+      }
+    ];
+    const merged = mergeSchedulesV2(rawItems, {});
+    assert.strictEqual(merged.length, 1);
+    const solo = merged[0];
+    assert.strictEqual(solo.endTime, undefined, '1건 클러스터에서도 역전된 endTime은 제거되어야 함');
+    assert.deepStrictEqual(solo.linkedScheduleIds, ['mnet_ext_02'], '자기 자신 ID만 제거되고 외부 유효 링크는 보존되어야 함');
   });
 
   return runner.summary();
