@@ -198,7 +198,6 @@ export function slimScheduleItem(item) {
   const cleanedUrl = cleanUrl(rawUrl);
 
   const isYoutube = item.source === 'youtube' || (cleanedUrl && (cleanedUrl.includes('youtube.com') || cleanedUrl.includes('youtu.be')));
-  const isCustom = Boolean(item.id && String(item.id).startsWith('custom_'));
 
   // mediaIds 배열 추출 및 정규화
   const extractedMediaId = extractMediaIdentifier(item);
@@ -216,7 +215,7 @@ export function slimScheduleItem(item) {
     title: item.title,
     startTime: item.startTime,
     endTime: (item.endTime && item.endTime !== item.startTime) ? item.endTime : undefined,
-    isAllday: Boolean(item.isAllday),
+    isAllday: item.isAllday ? true : undefined,
     typeId: item.typeId,
     url: cleanedUrl || undefined,
     mediaIds: mediaIds.length > 0 ? mediaIds : undefined,
@@ -227,10 +226,6 @@ export function slimScheduleItem(item) {
     // [유튜브 썸네일 간소화] videoId 기반 동적 생성 가능하므로 i.ytimg.com 중복 저장 배제
     thumbnail: (isYoutube && item.thumbnail && item.thumbnail.includes('i.ytimg.com')) ? undefined : (item.thumbnail || undefined),
     isOfficialYoutube: item.isOfficialYoutube || undefined,
-    // [하위 호환] custom_ 일정은 extField 100% 배제, 원본에 실제로 존재하는 유효 extField만 제한적 보존
-    extField: isCustom
-      ? undefined
-      : ((item.extField && item.extField.key && item.extField.value) ? item.extField : undefined),
     linkedScheduleIds: normalizedSlimLinks.length > 0 ? normalizedSlimLinks : undefined,
     // [참석 멤버 복원] starAttendees 보존
     starAttendees: (Array.isArray(item.starAttendees) && item.starAttendees.length > 0)
@@ -600,12 +595,8 @@ async function enrichSchedulesWithYouTubeOEmbed(schedules, allYtVideos = []) {
     // (2) 공식 채널 링크 표준화
     if (/youtube\.com\/@rescene_official|RESCENE\s*공식\s*YOUTUBE/i.test(rawText) || item.channel === 'RESCENE 공식 YOUTUBE 채널') {
       item.channel = 'RESCENE';
-      if (item.extField) item.extField.value = 'RESCENE';
-      else item.extField = { key: '채널', value: 'RESCENE' };
     } else if (/helloiamwoni|UCWpY0eSJtyO-qNAPbKFRSSg/i.test(rawText) || (item.channel && item.channel.includes('안원잘부'))) {
       item.channel = '안녕하세요원이입니다잘부탁드립니다';
-      if (item.extField) item.extField.value = '안녕하세요원이입니다잘부탁드립니다';
-      else item.extField = { key: '채널', value: '안녕하세요원이입니다잘부탁드립니다' };
     }
   });
 
@@ -659,7 +650,6 @@ async function enrichSchedulesWithYouTubeOEmbed(schedules, allYtVideos = []) {
             item.title = matched.title || item.title;
             item.thumbnail = matched.thumbnail || `https://img.youtube.com/vi/${matched.id}/hqdefault.jpg`;
             item.channel = matched.channelName || targetChannelName;
-            item.extField = { key: '채널', value: item.channel };
             item.typeText = "영상";
             item.typeId = 1;
             item.message = ""; // 블립 안내문구 제거
@@ -681,7 +671,7 @@ async function enrichSchedulesWithYouTubeOEmbed(schedules, allYtVideos = []) {
 
   schedules.forEach(item => {
     if (item._isShorts || item._isExcluded) return;
-    const text = [item.title, item.message, item.url, item.link, item.channel, item.extField?.value].filter(Boolean).join(' ');
+    const text = [item.title, item.message, item.url, item.link, item.channel].filter(Boolean).join(' ');
     const hasVid = text.match(/(?:youtu\.be\/|youtube\.com\/(?:embed\/|v\/|watch\?v=|watch\?.+&v=|shorts\/|live\/))([\w-]{11})/);
 
     // 타 채널 외부 방송(침착맨, 문명특급, 방송사, 페스티벌 등)은 공식 채널 스트림 매칭에서 제외
@@ -745,7 +735,6 @@ async function enrichSchedulesWithYouTubeOEmbed(schedules, allYtVideos = []) {
           item.link = item.url;
           item.thumbnail = matchedStream.thumbnail || `https://img.youtube.com/vi/${matchedStream.id}/hqdefault.jpg`;
           item.channel = 'RESCENE';
-          item.extField = { key: '채널', value: 'RESCENE' };
           item.typeText = "영상";
           item.typeId = 1;
           item.isOfficialYoutube = true;
@@ -842,7 +831,6 @@ async function enrichSchedulesWithYouTubeOEmbed(schedules, allYtVideos = []) {
           item.url = `https://www.youtube.com/watch?v=${vid}`;
           item.link = item.url;
           item.channel = officialChannelName;
-          item.extField = { key: '채널', value: officialChannelName };
           item.typeText = "영상";
           item.typeId = 1;
           item.message = ""; // 블립 안내문구 제거
@@ -859,10 +847,9 @@ async function enrichSchedulesWithYouTubeOEmbed(schedules, allYtVideos = []) {
         if (!item.link) item.link = item.url;
 
         // 원 채널명 보존
-        const effectiveChannel = authorName || item.channel || (item.extField?.value);
+        const effectiveChannel = authorName || item.channel;
         if (effectiveChannel) {
           item.channel = effectiveChannel;
-          item.extField = { key: '채널', value: effectiveChannel };
         }
 
         const isTvShow = isTvMainBroadcast(item, effectiveChannel);
@@ -1010,8 +997,7 @@ async function fetchMonthRawSchedules(year, month) {
               location: loc,
               channel: null,
               source: 'mnet',
-              starAttendees: attendees,
-              extField: loc ? { key: '장소', value: loc } : null
+              starAttendees: attendees
             };
           });
         }
@@ -1086,8 +1072,7 @@ async function fetchMonthRawSchedules(year, month) {
             location: loc,
             channel: ch,
             source: 'blip',
-            starAttendees: members,
-            extField: ext
+            starAttendees: members
           };
         });
       }
@@ -1452,10 +1437,7 @@ export function mergeSchedulesV2(rawItems, overridesV2) {
     } else if (excludeTypes.length > 0 && item.typeText && excludeTypes.includes(item.typeText)) {
       filterReason = `카테고리 제외 (${item.typeText})`;
     } else if (excludeChannels.length > 0) {
-      const channelValues = [
-        item.channel,
-        (item.extField && (item.extField.key === '채널' || item.extField.key === '방송사') ? item.extField.value : null)
-      ].filter(Boolean).map(s => s.trim().toLowerCase());
+      const channelValues = [item.channel].filter(Boolean).map(s => s.trim().toLowerCase());
 
       const matchedCh = excludeChannels.find(ex => {
         const cleanEx = ex.trim().toLowerCase();
@@ -1608,7 +1590,7 @@ export function mergeSchedulesV2(rawItems, overridesV2) {
     }
 
     // 1건 단독 클러스터를 포함해 모든 클러스터를 단일 경로로 합성·정제(역전 endTime/자기참조 링크 제거)
-    const synthetic = synthesizeCluster(cluster, { preserveLegacyExtField: true });
+    const synthetic = synthesizeCluster(cluster);
     if (synthetic) {
       finalResults.push(synthetic);
     }
@@ -1623,82 +1605,6 @@ export function mergeSchedulesV2(rawItems, overridesV2) {
   finalResults.masterItems = masterItems;
 
   return finalResults;
-}
-
-// v1.0 레거시 데이터 ➡️ v2.0 스키마 변환기
-export function migrateOverridesV1toV2(v1Data, sampleRawItems = []) {
-  const v2 = {
-    version: "2.0.0",
-    updatedAt: v1Data.updatedAt || new Date().toISOString(),
-    customSchedules: {},
-    sourceOverrides: {},
-    legacyAliases: {}
-  };
-
-  const createdList = v1Data.created || [];
-  const modifiedMap = v1Data.modified || {};
-  const deletedList = v1Data.deleted || [];
-
-  // 1) created 항목 마이그레이션
-  createdList.forEach(c => {
-    const rawKey = `${(c.startTime || '').slice(0, 10)}_${c.title}`;
-    const id = generateScheduleId('custom', c);
-
-    const mod = modifiedMap[rawKey] || modifiedMap[c.title] || {};
-    const merged = {
-      ...c,
-      ...mod,
-      id,
-      _isCustom: true,
-      source: c.source || 'custom'
-    };
-
-    v2.customSchedules[id] = merged;
-    v2.legacyAliases[rawKey] = id;
-    if (c._originKey) v2.legacyAliases[c._originKey] = id;
-  });
-
-  // 2) deleted 항목 마이그레이션
-  deletedList.forEach(delKey => {
-    const matchedRaw = sampleRawItems.find(r => {
-      const rKey = `${(r.startTime || '').slice(0, 10)}_${r.title}`;
-      return rKey === delKey || r.title === delKey;
-    });
-
-    const targetId = matchedRaw ? matchedRaw.id : `del_${crypto.createHash('sha256').update(delKey).digest('hex').slice(0, 8)}`;
-    v2.sourceOverrides[targetId] = {
-      ...v2.sourceOverrides[targetId],
-      id: targetId,
-      isDeleted: true
-    };
-    v2.legacyAliases[delKey] = targetId;
-  });
-
-  // 3) modified 중 created에 속하지 않은 원본 오버라이드 마이그레이션
-  Object.entries(modifiedMap).forEach(([mKey, mVal]) => {
-    if (v2.legacyAliases[mKey]) return; // 이미 custom에 매핑됨
-
-    const matchedRaw = sampleRawItems.find(r => {
-      const rKey = `${(r.startTime || '').slice(0, 10)}_${r.title}`;
-      return (mVal && mVal.id && r.id === mVal.id) || rKey === mKey || r.title === (mVal && mVal.title);
-    });
-
-    // ID 불변성 원칙: 기존 고유 ID 최우선 보존 (Canonical 규격 custom_ 유지, mod_ 금지)
-    const datePrefix = (mVal && mVal.startTime ? mVal.startTime.slice(2, 10).replace(/-/g, '') : new Date().toISOString().slice(2, 10).replace(/-/g, ''));
-    const randHash = crypto.createHash('sha256').update(mKey).digest('hex').slice(0, 8);
-    const targetId = (mVal && mVal.id && typeof mVal.id === 'string' && mVal.id.trim())
-      ? mVal.id.trim()
-      : (matchedRaw ? matchedRaw.id : (v2.legacyAliases[mKey] || `custom_${datePrefix}_${randHash}`));
-
-    v2.sourceOverrides[targetId] = {
-      ...v2.sourceOverrides[targetId],
-      ...mVal,
-      id: targetId
-    };
-    v2.legacyAliases[mKey] = targetId;
-  });
-
-  return v2;
 }
 
 // [Gist 보정 규칙] 최신 오버라이드 데이터 로드 및 v2.0 적용
@@ -1741,11 +1647,5 @@ async function applyScheduleOverrides(scheduleList) {
     return scheduleList;
   }
 
-  // v1.0 레거시 데이터인 경우 v2.0 구조로 실시간 마이그레이션 호환 처리
-  let overridesV2 = overridesData;
-  if (overridesData.version !== "2.0.0") {
-    overridesV2 = migrateOverridesV1toV2(overridesData, scheduleList);
-  }
-
-  return mergeSchedulesV2(scheduleList, overridesV2);
+  return mergeSchedulesV2(scheduleList, overridesData);
 }

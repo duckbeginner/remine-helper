@@ -190,10 +190,7 @@ export async function run() {
     assertEqual(syn.starAttendees.length, 2);
     assertEqual(syn.endTime, undefined, '역전된 endTime은 합성 결과에서 제거되어야 합니다.');
     assertDeepEqual(syn.linkedScheduleIds, ['yt_1', 'blip_1']);
-    assertEqual(syn.extField, undefined, '기본 옵션에서는 extField를 전파하지 않아야 합니다.');
-
-    const synLegacy = synthesizeCluster(cluster, { preserveLegacyExtField: true });
-    assertDeepEqual(synLegacy.extField, { value: 'legacy' });
+    assertEqual(syn.extField, undefined, '합성 결과에서 extField를 전파하지 않아야 합니다.');
   });
 
   runner.test('실데이터 정합성 검증: master-schedules.json 클러스터링 및 합성 불변식 확인', () => {
@@ -222,7 +219,7 @@ export async function run() {
       if (visited.has(item.id)) continue;
       const cluster = buildScheduleClusterTransitive(item, activeItems);
       cluster.forEach(c => visited.add(c.id));
-      const syn = synthesizeCluster(cluster, { preserveLegacyExtField: true });
+      const syn = synthesizeCluster(cluster);
       assert(syn && syn.id, '합성된 클러스터에는 반드시 id가 존재해야 합니다.');
       assert(!(syn.linkedScheduleIds || []).includes(syn.id), `${syn.id}: 자기 자신 ID가 linkedScheduleIds에 포함되면 안 됩니다.`);
       if (syn.startTime && syn.endTime) {

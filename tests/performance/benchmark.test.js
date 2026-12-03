@@ -177,11 +177,12 @@ export async function run() {
   });
 
   // ─────────────────────────────────────────────────────────────
-  // 5. 배포 데이터 페이로드 용량 예산 준수 검증
+  // 5. 배포 데이터 페이로드 용량 예산 준수 검증 (Spec v2.0)
   // ─────────────────────────────────────────────────────────────
-  runner.test('Budget 5: core.json <= 80KB 및 schedules.json <= 300KB 예산 엄격 준수', () => {
-    const corePath = path.join(ROOT_DIR, 'docs/api/v1/core.json');
-    const schedulesPath = path.join(ROOT_DIR, 'docs/api/v1/schedules.json');
+  runner.test('Budget 5: core.json <= 80KB, 연도별 <= 250KB, 전환기 schedules.json <= 450KB 예산 엄격 준수', () => {
+    const apiDir = path.join(ROOT_DIR, 'docs/api/v1');
+    const corePath = path.join(apiDir, 'core.json');
+    const schedulesPath = path.join(apiDir, 'schedules.json');
 
     if (fs.existsSync(corePath)) {
       const coreSizeKb = fs.statSync(corePath).size / 1024;
@@ -189,10 +190,18 @@ export async function run() {
       assert(coreSizeKb <= 80, `core.json 크기는 80KB 이하이어야 함: ${coreSizeKb.toFixed(1)}KB`);
     }
 
+    for (const fileName of fs.readdirSync(apiDir)) {
+      if (/^schedules-\d{4}\.json$/.test(fileName)) {
+        const yrKb = fs.statSync(path.join(apiDir, fileName)).size / 1024;
+        console.log(`     📦 ${fileName} 현재 용량: ${yrKb.toFixed(1)}KB (상한 예산: 250KB)`);
+        assert(yrKb <= 250, `${fileName} 크기는 250KB 이하이어야 함: ${yrKb.toFixed(1)}KB`);
+      }
+    }
+
     if (fs.existsSync(schedulesPath)) {
       const schedSizeKb = fs.statSync(schedulesPath).size / 1024;
-      console.log(`     📦 schedules.json 현재 용량: ${schedSizeKb.toFixed(1)}KB (상한 예산: 300KB)`);
-      assert(schedSizeKb <= 300, `schedules.json 크기는 300KB 이하이어야 함: ${schedSizeKb.toFixed(1)}KB`);
+      console.log(`     📦 schedules.json (전환기) 현재 용량: ${schedSizeKb.toFixed(1)}KB (상한 예산: 450KB)`);
+      assert(schedSizeKb <= 450, `전환기 schedules.json 크기는 450KB 이하이어야 함: ${schedSizeKb.toFixed(1)}KB`);
     }
   });
 

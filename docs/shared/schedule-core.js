@@ -374,15 +374,12 @@ export function determineClusterPrimary(cluster) {
  * 클러스터 내 일정들을 대표 일정 기준으로 단일 합성 레코드로 병합한다.
  * 대표 일정의 title을 우선 보존하고 빈 보조 필드만 서브 일정에서 보충한다.
  * @param {Array<object>} cluster
- * @param {object} [options]
- * @param {boolean} [options.preserveLegacyExtField=false]
  * @returns {object|null}
  */
-export function synthesizeCluster(cluster, options = {}) {
+export function synthesizeCluster(cluster) {
   const primary = determineClusterPrimary(cluster);
   if (!primary) return null;
 
-  const { preserveLegacyExtField = false } = options;
   const secondaries = cluster.filter(c => c && typeof c === 'object' && c !== primary && (!primary.id || c.id !== primary.id));
   const synthetic = { ...primary };
 
@@ -417,10 +414,6 @@ export function synthesizeCluster(cluster, options = {}) {
       if (mergedMedia.size > 0) {
         synthetic.mediaIds = Array.from(mergedMedia);
       }
-    }
-
-    if (preserveLegacyExtField && !synthetic.extField && sec.extField) {
-      synthetic.extField = sec.extField;
     }
   }
 

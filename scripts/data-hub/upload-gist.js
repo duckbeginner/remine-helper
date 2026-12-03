@@ -21,18 +21,31 @@ const GIST_ID = process.env.GIST_ID || "44b49b328233ef6157499debe03f165c";
 const GIST_TOKEN = process.env.GIST_TOKEN || process.env.GH_TOKEN;
 
 // 핵심 데이터 해시 계산 (updatedAt 타임스탬프 제외)
-function calculateHash(data, type) {
+export function calculateHash(data, type) {
   let core;
   if (type === 'core') {
     core = {
       youtube: data.youtube,
       sns: data.sns,
-      activeItems: data.schedules?.activeItems
+      activeItems: data.schedules?.activeItems,
+      availableYears: data.schedules?.availableYears
     };
   } else {
     core = data.items;
   }
   return crypto.createHash('sha256').update(JSON.stringify(core)).digest('hex');
+}
+
+/**
+ * 지정된 디렉터리에서 연도별 스케줄 아카이브 파일명(`schedules-YYYY.json`)을 정렬해 반환한다.
+ * @param {string} [outputDir]
+ * @returns {string[]}
+ */
+export function collectYearlyScheduleFiles(outputDir = OUTPUT_DIR) {
+  if (!fs.existsSync(outputDir)) return [];
+  return fs.readdirSync(outputDir)
+    .filter(name => /^schedules-\d{4}\.json$/.test(name))
+    .sort();
 }
 
 // High-Water Mark 검증 순수 함수 (Fail-Closed & 독립 가드)
@@ -189,6 +202,22 @@ async function updateGist() {
       console.log(`📦 [master-schedules.json] 변경 감지 -> 업로드 대상 포함 (${masterSizeKb} KB)`);
     } else {
       console.log(`⚡ [master-schedules.json] 변경 없음 (No Change, ${masterSizeKb} KB)`);
+    }
+  }
+
+  // 연도별 schedules-{YYYY}.json 변경 검사 및 1:1 업로드 대상 포함
+  const yearlyFiles = collectYearlyScheduleFiles(OUTPUT_DIR);
+  for (const fileName of yearlyFiles) {
+    const yrObj = JSON.parse(fs.readFileSync(path.join(OUTPUT_DIR, fileName), 'utf8'));
+    const yrMin = JSON.stringify(yrObj);
+    const yrSizeKb = (Buffer.byteLength(yrMin) / 1024).toFixed(2);
+    const yrHash = calculateHash(yrObj, 'schedules');
+    currentHashes[fileName] = yrHash;
+    if (prevHashes[fileName] !== yrHash) {
+      filesPayload[fileName] = { content: yrMin };
+      console.log(`📦 [${fileName}] 변경 감지 -> 업로드 대상 포함 (${yrSizeKb} KB)`);
+    } else {
+      console.log(`⚡ [${fileName}] 변경 없음 (No Change, ${yrSizeKb} KB)`);
     }
   }
 

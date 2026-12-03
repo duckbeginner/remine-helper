@@ -74,7 +74,9 @@ export async function run() {
       assert(!isNaN(timeVal), `[idx:${index}] startTime('${item.startTime}')은 유효한 날짜여야 합니다.`);
 
       if (item.endTime) {
-        assert(!isNaN(new Date(item.endTime).getTime()), `[idx:${index}] endTime은 유효한 날짜여야 합니다.`);
+        const endVal = new Date(item.endTime).getTime();
+        assert(!isNaN(endVal), `[idx:${index}] endTime은 유효한 날짜여야 합니다.`);
+        assert(endVal >= timeVal, `[idx:${index}] endTime은 startTime 이상이어야 합니다.`);
       }
     });
   });
@@ -98,21 +100,23 @@ export async function run() {
     });
   });
 
-  // 6. 하위 호환성 정책: 최상위 필드와 extField 간의 안전성
-  runner.test('하위 호환성: channel/location과 extField 유예 기간 정합성 검증', () => {
+  // 6. Spec v2.0 정합성: extField 완전 제거 및 연도별 아카이브 파일 계약 검증
+  runner.test('Spec v2.0: extField 0건 제거 및 core.availableYears / schedules-{YYYY}.json 계약 검증', () => {
+    const core = JSON.parse(fs.readFileSync(CORE_FILE, 'utf8'));
     const scheds = JSON.parse(fs.readFileSync(SCHEDULES_FILE, 'utf8'));
 
-    // 채널이나 장소가 있는 아이템 중 extField가 올바르게 보조하고 있는지 표본 검증
-    let extFieldCount = 0;
-    scheds.items.forEach(item => {
-      if (item.extField) {
-        extFieldCount++;
-        assert(item.extField.key && item.extField.value, 'extField는 key와 value를 포함해야 합니다.');
-      }
-    });
+    const extCount = [...(scheds.items || []), ...(core.schedules?.activeItems || [])].filter(it => it && it.extField !== undefined).length;
+    assert.strictEqual(extCount, 0, `배포본(core.json, schedules.json) 내 extField는 0건이어야 합니다. (잔존: ${extCount}건)`);
 
-    // 배포된 v1.0.3 기준 기존 데이터에는 extField가 안정적으로 포함되어 있어야 함
-    assert(extFieldCount > 0, '하위 호환을 위한 extField가 1개 이상 유지되어야 합니다.');
+    const years = core.schedules?.availableYears;
+    assert(Array.isArray(years) && years.length > 0, 'core.schedules.availableYears 배열이 존재해야 합니다.');
+    for (const yr of years) {
+      const yrFile = path.join(API_DIR, `schedules-${yr}.json`);
+      assert(fs.existsSync(yrFile), `schedules-${yr}.json 파일이 존재해야 합니다.`);
+      const yrData = JSON.parse(fs.readFileSync(yrFile, 'utf8'));
+      assert.strictEqual(yrData.year, yr, `schedules-${yr}.json의 year 필드가 ${yr}이어야 합니다.`);
+      assert.strictEqual(yrData.items.length, yrData.totalCount, `schedules-${yr}.json의 totalCount가 일치해야 합니다.`);
+    }
   });
 
   return runner.summary();
