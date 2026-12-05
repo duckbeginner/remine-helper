@@ -18,6 +18,12 @@ import {
   isShortsSchedule
 } from '../../scripts/data-hub/collectors/schedule.js';
 import { computePureDiff } from '../../docs/shared/schedule-core.js';
+import {
+  createEmptyOverridesV2,
+  isValidScheduleItem,
+  normalizeOverridesV2,
+  applyEditToDraft
+} from '../../docs/shared/ops-state.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -71,11 +77,16 @@ export async function run() {
     const badVirtualKey = '2026-09-23_동구동락 축제';
     assert(isVirtualKey(badVirtualKey), '날짜_제목 형식은 가상키로 감지되어 차단되어야 합니다.');
 
-    // ops.js 내 누락 일정 복원 시 가상키 유입 차단 가드 정적 검증
-    assert(
-      opsCode.includes("!/^(mnet_|blip_|yt_|custom_)/.test(k)"),
-      'ops.js 누락 일정 복원 진입부에 Canonical prefix 미준수 키 차단 가드가 존재해야 합니다.'
-    );
+    // ops-state.js normalizeOverridesV2가 가상키를 원천 차단하는지 프로덕션 함수 직접 검증
+    const sanitized = normalizeOverridesV2({
+      version: '2.0.0',
+      sourceOverrides: {
+        '2026-09-23_동구동락 축제': { isDeleted: true },
+        mnet_1116119: { title: '유효' }
+      }
+    });
+    assert.strictEqual(sanitized.sourceOverrides['2026-09-23_동구동락 축제'], undefined, '가상키는 차단되어야 합니다.');
+    assert.strictEqual(sanitized.sourceOverrides.mnet_1116119?.title, '유효', 'Canonical ID는 보존되어야 합니다.');
   });
 
   // =========================================================================
@@ -88,11 +99,8 @@ export async function run() {
     const kstHours = (utcDate.getUTCHours() + 9) % 24;
     assert(kstHours === 12, 'UTC 03시는 KST 12시로 정확히 변환되어야 합니다.');
 
-    // ops.js의 isIdenticalToRaw 시간 비교가 KST 오프셋을 사용하는지 정적 검증
-    assert(
-      opsCode.includes('(rd.getUTCHours() + 9) % 24'),
-      'ops.js isIdenticalToRaw에서 KST 기준 오프셋 시간 계산을 수행해야 합니다.'
-    );
+    const kstIso = new Date('2026-09-23T12:00:00+09:00').getTime();
+    assert.strictEqual(utcDate.getTime(), kstIso, 'UTC 03:00Z와 KST 12:00+09:00은 동일 epoch timestamp여야 합니다.');
   });
 
   runner.test('Unit 2-2: 종일 일정(isAllday: true)의 시간 정합성', () => {
@@ -133,15 +141,7 @@ export async function run() {
     );
   });
 
-  runner.test('Unit 2-4: 깨진 데이터(NaN Date, 빈 제목 등)의 Fail-Safe 필터링 (ops.js 스키마 검증)', () => {
-    // ops.js 내 isValidScheduleItem 함수를 추출하여 실행 검증
-    const validatorMatch = opsCode.match(/function isValidScheduleItem\([\s\S]*?^    \}/m);
-    assert(validatorMatch, 'ops.js 내 isValidScheduleItem 소스가 추출되어야 합니다.');
-    const isValidScheduleItem = new Function(`
-      ${validatorMatch[0]}
-      return isValidScheduleItem;
-    `)();
-
+  runner.test('Unit 2-4: 깨진 데이터(NaN Date, 빈 제목 등)의 Fail-Safe 필터링 (ops-state.js 프로덕션 검증)', () => {
     assert(!isValidScheduleItem({ title: '', startTime: '2026-09-23T12:00:00+09:00' }), '빈 제목은 무효화되어야 합니다.');
     assert(!isValidScheduleItem({ title: '유효 제목', startTime: 'invalid-date' }), 'NaN 날짜는 무효화되어야 합니다.');
     assert(isValidScheduleItem({ id: 'mnet_1', title: '유효 제목', startTime: '2026-09-23T12:00:00+09:00' }), '정상 데이터는 유효해야 합니다.');
@@ -351,15 +351,27 @@ export async function run() {
     );
   });
 
-  runner.test('Unit 6-2: isIdenticalToRaw 가드: typeId/참석멤버/대표일정 변경 시 롤백 차단 및 원본 일치 시 안전 복원', () => {
-    assert(
-      opsCode.includes('isTypeIdSame') && opsCode.includes('isAttendeesSame') && opsCode.includes('isPrimarySame'),
-      'isIdenticalToRaw 검사 시 typeId, starAttendees, isPrimary가 모두 동등성 비교에 포함되어야 합니다. (Silent Revert 차단)'
-    );
-    assert(
-      opsCode.includes('isTypeIdSame &&'),
-      'isIdenticalToRaw 조건식에 isTypeIdSame이 필수 결합되어야 합니다.'
-    );
+  runner.test('Unit 6-2: applyEditToDraft 가드: typeId/참석멤버/대표일정 변경 시 롤백 차단 및 원본 일치 시 안전 복원', () => {
+    const master = [{
+      id: 'mnet_1',
+      title: '원본 방송',
+      startTime: '2026-09-23T12:00:00+09:00',
+      typeId: 'broadcast',
+      starAttendees: [{ name: '원희' }],
+      isPrimary: false
+    }];
+
+    const d1 = applyEditToDraft(master, createEmptyOverridesV2(), { ...master[0], typeId: 'radio' });
+    assert.strictEqual(d1.sourceOverrides.mnet_1?.typeId, 'radio', 'typeId 변경 시 롤백되지 않고 보존되어야 합니다.');
+
+    const d2 = applyEditToDraft(master, createEmptyOverridesV2(), { ...master[0], starAttendees: [] });
+    assert(Array.isArray(d2.sourceOverrides.mnet_1?.starAttendees) && d2.sourceOverrides.mnet_1.starAttendees.length === 0, 'starAttendees 빈 배열 변경 시 보존되어야 합니다.');
+
+    const d3 = applyEditToDraft(master, createEmptyOverridesV2(), { ...master[0], isPrimary: true });
+    assert.strictEqual(d3.sourceOverrides.mnet_1?.isPrimary, true, 'isPrimary 변경 시 보존되어야 합니다.');
+
+    const dReverted = applyEditToDraft(master, d3, { ...master[0] });
+    assert.strictEqual(dReverted.sourceOverrides.mnet_1, undefined, '마스터 원본과 완전히 일치 시 sourceOverrides 엔트리가 안전 복원(제거)되어야 합니다.');
   });
 
   runner.test('Unit 6-3: 일정 연결 (applyLinkTarget): 양방향 링크 및 상대방 속성 100% 보존', () => {

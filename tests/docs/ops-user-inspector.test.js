@@ -88,9 +88,18 @@ export async function run() {
     assert(saveFuncMatch, 'onSaveToGistClick 함수 내 payload.files 선언이 존재해야 합니다.');
 
     const filesContent = saveFuncMatch[1];
-    assert(filesContent.includes('"schedule-overrides.json"'), 'payload.files에 schedule-overrides.json이 포함되어야 합니다.');
-    assert(!filesContent.includes('"schedules.json"'), 'payload.files에 사용자 배포본 schedules.json이 직접 포함되어서는 안 됩니다.');
-    assert(!filesContent.includes('"core.json"'), 'payload.files에 사용자 배포본 core.json이 직접 포함되어서는 안 됩니다.');
+    assert(
+      filesContent.includes('"schedule-overrides.json"') || filesContent.includes("'schedule-overrides.json'"),
+      'payload.files에 schedule-overrides.json이 포함되어야 합니다.'
+    );
+    assert(
+      !filesContent.includes('"schedules.json"') && !filesContent.includes("'schedules.json'"),
+      'payload.files에 사용자 배포본 schedules.json이 직접 포함되어서는 안 됩니다.'
+    );
+    assert(
+      !filesContent.includes('"core.json"') && !filesContent.includes("'core.json'"),
+      'payload.files에 사용자 배포본 core.json이 직접 포함되어서는 안 됩니다.'
+    );
   });
 
   // ─────────────────────────────────────────────────────────────

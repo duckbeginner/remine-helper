@@ -6,11 +6,20 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { TestRunner, assert } from '../test-helper.js';
 import { computePureDiff } from '../../docs/shared/schedule-core.js';
+import {
+  SAFE_OVERRIDE_FIELDS,
+  createEmptyOverridesV2,
+  deriveSchedules,
+  applyEditToDraft,
+  evaluateCircuitBreaker,
+  normalizeOverridesV2
+} from '../../docs/shared/ops-state.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '../..');
 const OPS_JS_PATH = path.join(ROOT_DIR, 'docs/ops.js');
+const OPS_STATE_JS_PATH = path.join(ROOT_DIR, 'docs/shared/ops-state.js');
 const HUB_SCHEDULE_JS_PATH = path.join(ROOT_DIR, 'scripts/data-hub/collectors/schedule.js');
 
 export async function run() {
@@ -18,54 +27,47 @@ export async function run() {
   runner.run();
 
   const opsCode = fs.readFileSync(OPS_JS_PATH, 'utf8');
+  const opsStateCode = fs.readFileSync(OPS_STATE_JS_PATH, 'utf8');
   const hubScheduleCode = fs.readFileSync(HUB_SCHEDULE_JS_PATH, 'utf8');
 
   // ─────────────────────────────────────────────────────────────
-  // 1. [DEFECT-01 방어 검증] Gist diff 기준 객체는 불변 원본(rawBaseSchedules)이어야 함
+  // 1. [DEFECT-01 방어 검증] Gist diff 기준 객체는 불변 원본(masterItems / rawBaseSchedules)이어야 함
   // ─────────────────────────────────────────────────────────────
-  runner.test('DEFECT-01 Guard: onSaveToGistClick에서 allSchedules가 아닌 rawBaseSchedules를 diff 기준으로 사용해야 함', () => {
-    // onSaveToGistClick 함수 바디 추출
-    const saveMatch = opsCode.match(/async function onSaveToGistClick\([\s\S]*?^    \}/m);
-    assert(saveMatch, 'onSaveToGistClick 함수가 존재해야 합니다.');
-    const saveBody = saveMatch[0];
+  runner.test('DEFECT-01 Guard: applyEditToDraft 및 mergeOverrides3Way가 불변 마스터 기준으로 diff를 추출해야 함', () => {
+    assert(
+      opsCode.includes("from './shared/ops-state.js'") &&
+      opsCode.includes('applyEditToDraft(') &&
+      opsCode.includes('mergeOverrides3Way('),
+      'ops.js는 ./shared/ops-state.js의 applyEditToDraft 및 mergeOverrides3Way를 사용해야 합니다.'
+    );
+    assert(
+      opsStateCode.includes('computePureDiff(baseMaster, entity)'),
+      'ops-state.js applyEditToDraft는 불변 masterItem 기준으로 computePureDiff를 수행해야 합니다.'
+    );
 
-    // computePureDiff 호출 부근 탐색
-    const diffLoopMatch = saveBody.match(/Object\.entries\(mergedModified\)[\s\S]*?computePureDiff\(([^,]+),/);
-    assert(diffLoopMatch, 'mergedModified 순회 루프 내에서 computePureDiff가 호출되어야 합니다.');
-    
-    // allSchedules.find가 아닌 rawList / rawBaseSchedules를 사용하는지 확인
-    assert(
-      !saveBody.includes('allSchedules.find(s => s && (s.id === mKey'),
-      '이미 수정된 allSchedules를 diff 기준 객체로 조회해서는 안 됩니다. (DEFECT-01 치명적 결함 방어)'
-    );
-    assert(
-      saveBody.includes('rawBaseSchedules') && saveBody.includes('rawList.find'),
-      '불변 공식 원본인 rawBaseSchedules(rawList)를 기준으로 computePureDiff를 수행해야 합니다.'
-    );
+    const master = [{ id: 'mnet_1', title: '원본 제목', startTime: '2026-05-01T10:00:00+09:00', source: 'mnet' }];
+    let draft = createEmptyOverridesV2();
+    draft = applyEditToDraft(master, draft, { id: 'mnet_1', title: '수정 제목', startTime: '2026-05-01T10:00:00+09:00' });
+    assert.strictEqual(draft.sourceOverrides.mnet_1?.title, '수정 제목');
+    // 다시 원본 제목으로 되돌리면 diff가 null이 되어 sourceOverrides에서 제거되어야 함
+    draft = applyEditToDraft(master, draft, { id: 'mnet_1', title: '원본 제목', startTime: '2026-05-01T10:00:00+09:00' });
+    assert.strictEqual(draft.sourceOverrides.mnet_1, undefined, '마스터 원본과 일치 시 sourceOverrides 엔트리가 제거되어야 합니다.');
   });
 
   // ─────────────────────────────────────────────────────────────
   // 2. [DEFECT-02 방어 검증] 포털 새로고침 하이드레이션 SAFE_OVERRIDE_FIELDS 완전성
   // ─────────────────────────────────────────────────────────────
-  runner.test('DEFECT-02 Guard: SAFE_OVERRIDE_FIELDS 및 allSchedules 하이드레이션에 starAttendees, isPrimary 완비', () => {
-    const safeFieldsMatch = opsCode.match(/const SAFE_OVERRIDE_FIELDS = \[([\s\S]*?)\];/);
-    assert(safeFieldsMatch, 'SAFE_OVERRIDE_FIELDS 선언이 존재해야 합니다.');
-    const safeFields = safeFieldsMatch[1];
+  runner.test('DEFECT-02 Guard: SAFE_OVERRIDE_FIELDS 및 deriveSchedules 하이드레이션에 starAttendees, isPrimary 완비', () => {
+    assert(SAFE_OVERRIDE_FIELDS.includes('starAttendees'), 'SAFE_OVERRIDE_FIELDS에 starAttendees가 포함되어야 합니다.');
+    assert(SAFE_OVERRIDE_FIELDS.includes('isPrimary'), 'SAFE_OVERRIDE_FIELDS에 isPrimary가 포함되어야 합니다.');
+    assert(SAFE_OVERRIDE_FIELDS.includes('endTime'), 'SAFE_OVERRIDE_FIELDS에 endTime이 포함되어야 합니다.');
 
-    assert(safeFields.includes("'starAttendees'"), 'SAFE_OVERRIDE_FIELDS에 starAttendees가 포함되어야 합니다.');
-    assert(safeFields.includes("'isPrimary'"), 'SAFE_OVERRIDE_FIELDS에 isPrimary가 포함되어야 합니다.');
-
-    // 하이드레이션 매핑 시 배열/불린 변환 여부
-    assert(
-      opsCode.includes("itemCopy[f] = Array.isArray(mod[f]) ? [...mod[f]] : []") ||
-      opsCode.includes("Array.isArray(mod.starAttendees)"),
-      'allSchedules 생성 시 starAttendees의 배열 복사가 보장되어야 합니다.'
-    );
-    assert(
-      opsCode.includes("itemCopy[f] = Boolean(mod[f])") ||
-      opsCode.includes("Boolean(mod.isPrimary)"),
-      'allSchedules 생성 시 isPrimary의 불린 정규화가 보장되어야 합니다.'
-    );
+    const master = [{ id: 'blip_10', title: '방송', startTime: '2026-05-01T10:00:00+09:00', source: 'blip' }];
+    const ov = createEmptyOverridesV2();
+    ov.sourceOverrides.blip_10 = { starAttendees: [{ name: '원희' }], isPrimary: 1 };
+    const derived = deriveSchedules(master, ov);
+    assert(Array.isArray(derived[0].starAttendees) && derived[0].starAttendees.length === 1, 'starAttendees 배열 복사가 보장되어야 합니다.');
+    assert.strictEqual(derived[0].isPrimary, true, 'isPrimary 불린 정규화가 보장되어야 합니다.');
   });
 
   // ─────────────────────────────────────────────────────────────
@@ -96,15 +98,11 @@ export async function run() {
   // ─────────────────────────────────────────────────────────────
   runner.test('DEFECT-04, 06 Guard: Circuit Breaker의 Fail-Closed 동작 및 소규모/커스텀 보호망 확인', () => {
     assert(
-      opsCode.includes('baselineSourceCount'),
-      '서킷 브레이커는 원격 조회 실패 시에도 로컬 appliedOverrides를 기준선으로 삼아야 합니다. (Fail-Closed)'
+      opsCode.includes('evaluateCircuitBreaker('),
+      'ops.js 저장 경로에서 evaluateCircuitBreaker를 호출해야 합니다.'
     );
     assert(
-      opsCode.includes('baselineCustomCount'),
-      '서킷 브레이커는 커스텀 일정(customSchedules) 급감도 보호해야 합니다.'
-    );
-    assert(
-      opsCode.includes('baselineSourceCount >= 10 && baselineSourceCount < 100'),
+      opsStateCode.includes('baselineSourceCount >= 10 && baselineSourceCount < 100'),
       '서킷 브레이커는 10~99건의 소규모 데이터셋도 50% 급감 방어로 보호해야 합니다.'
     );
   });
@@ -112,7 +110,7 @@ export async function run() {
   // ─────────────────────────────────────────────────────────────
   // 5. [DEFECT-05 & DEFECT-09 방어 검증] 모달 저장 가드 (starAttendees / isPrimary)
   // ─────────────────────────────────────────────────────────────
-  runner.test('DEFECT-05 & 09 Guard: 모달 멤버 전체 해제 빈 배열 명시 및 isIdenticalToRaw 오판 롤백 방어', () => {
+  runner.test('DEFECT-05 & 09 Guard: 모달 멤버 전체 해제 빈 배열 명시 및 starAttendees/isPrimary 변경 시 오판 롤백 방어', () => {
     assert(
       opsCode.includes('allAttendeeCbs.length > 0') && opsCode.includes('starAttendees = Array.from(attendeeCbs)'),
       '모달에 멤버 UI가 존재할 때 체크된 멤버가 없으면 빈 배열 []로 명시하여 해제를 전달해야 합니다.'
@@ -122,24 +120,38 @@ export async function run() {
       coreCode.includes('editedItem.starAttendees !== undefined'),
       '공유 코어 computePureDiff에서 starAttendees !== undefined 검사를 수행하여 빈 배열 변경을 감지해야 합니다.'
     );
+
+    const master = [{ id: 'mnet_2', title: '방송', startTime: '2026-05-01T10:00:00+09:00', starAttendees: [{ name: '원희' }], isPrimary: false }];
+    const draftAfterAttendeesClear = applyEditToDraft(master, createEmptyOverridesV2(), {
+      id: 'mnet_2',
+      title: '방송',
+      startTime: '2026-05-01T10:00:00+09:00',
+      starAttendees: [],
+      isPrimary: false
+    });
     assert(
-      opsCode.includes('isAttendeesSame') && opsCode.includes('isPrimarySame'),
-      'isIdenticalToRaw 검사 시 참석 멤버 및 대표 일정 여부를 동등성 비교에 반드시 포함해야 합니다. (DEFECT-09 치명적 롤백 방어)'
+      Array.isArray(draftAfterAttendeesClear.sourceOverrides.mnet_2?.starAttendees) &&
+      draftAfterAttendeesClear.sourceOverrides.mnet_2.starAttendees.length === 0,
+      '제목/시간이 동일해도 starAttendees 빈 배열 해제 시 롤백되지 않고 보존되어야 합니다.'
     );
-    assert(
-      opsCode.includes('isLinksSame &&\n                  isAttendeesSame &&\n                  isPrimarySame'),
-      'isIdenticalToRaw의 최종 판정 조건식에 isAttendeesSame과 isPrimarySame이 포함되어야 합니다.'
-    );
+    const draftAfterPrimary = applyEditToDraft(master, createEmptyOverridesV2(), {
+      id: 'mnet_2',
+      title: '방송',
+      startTime: '2026-05-01T10:00:00+09:00',
+      starAttendees: [{ name: '원희' }],
+      isPrimary: true
+    });
+    assert.strictEqual(draftAfterPrimary.sourceOverrides.mnet_2?.isPrimary, true, 'isPrimary 변경 시 롤백되지 않고 보존되어야 합니다.');
   });
 
   // ─────────────────────────────────────────────────────────────
-  // 6. [POTENTIAL-01 방어 검증] mergedModified 내 custom_ 접두사 안전 승격
+  // 6. [POTENTIAL-01 방어 검증] custom_ 접두사 안전 격리
   // ─────────────────────────────────────────────────────────────
-  runner.test('POTENTIAL-01 Guard: mergedModified에서 custom_ 접두사를 가진 항목을 createdMap으로 안전 격리', () => {
-    assert(
-      opsCode.includes("mKey && String(mKey).startsWith('custom_')"),
-      'mergedModified 정제 시 _isCustom 플래그 누락 시에도 custom_ 키를 감지하여 승격 격리해야 합니다.'
-    );
+  runner.test('POTENTIAL-01 Guard: custom_ 접두사 항목이 sourceOverrides로 유입되지 않고 customSchedules에 격리됨', () => {
+    const customOnly = { id: 'custom_260501_test1', title: '커스텀', startTime: '2026-05-01T10:00:00+09:00' };
+    const draft = applyEditToDraft([], createEmptyOverridesV2(), customOnly, { isCreate: true });
+    assert(draft.customSchedules.custom_260501_test1, 'custom_ 항목은 customSchedules에 저장되어야 합니다.');
+    assert.strictEqual(draft.sourceOverrides.custom_260501_test1, undefined, 'custom_ 항목은 sourceOverrides에 들어가면 안 됩니다.');
   });
 
   // ─────────────────────────────────────────────────────────────
@@ -179,95 +191,17 @@ export async function run() {
   });
 
   // ─────────────────────────────────────────────────────────────
-  // 8. [프로덕션 런타임 검증] Circuit Breaker Fail-Closed 시뮬레이션
+  // 8. [프로덕션 런타임 검증] Circuit Breaker Fail-Closed 검증 (ops-state.js 직접 구동)
   // ─────────────────────────────────────────────────────────────
-  runner.test('Runtime Circuit Breaker: 원격 실패 시 로컬 appliedOverrides 기준선 Fail-Closed 검증', () => {
-    // 서킷 브레이커 가드 로직 시뮬레이션
-    function evaluateCircuitBreaker(remoteOverrides, appliedOverrides, sourceOverrides, customSchedules) {
-      const baselineSourceCount = (remoteOverrides && remoteOverrides.sourceOverrides && typeof remoteOverrides.sourceOverrides === 'object')
-        ? Object.keys(remoteOverrides.sourceOverrides).length
-        : (appliedOverrides && appliedOverrides.modified)
-          ? (Object.keys(appliedOverrides.modified).length + (appliedOverrides.deleted ? appliedOverrides.deleted.size : 0))
-          : 0;
-
-      const baselineCustomCount = (remoteOverrides && remoteOverrides.customSchedules && typeof remoteOverrides.customSchedules === 'object')
-        ? Object.keys(remoteOverrides.customSchedules).length
-        : (appliedOverrides && Array.isArray(appliedOverrides.created))
-          ? appliedOverrides.created.length
-          : 0;
-
-      const newSourceCount = Object.keys(sourceOverrides).length;
-      const newCustomCount = Object.keys(customSchedules).length;
-
-      if (baselineSourceCount >= 100 && newSourceCount < baselineSourceCount * 0.7) {
-        throw new Error(`[안전 차단기] 비정상적 데이터 급감 감지: 기존 기준 ${baselineSourceCount}건 중 ${newSourceCount}건만 감지되어 저장이 긴급 차단되었습니다.`);
-      }
-      if (baselineSourceCount >= 10 && baselineSourceCount < 100 && newSourceCount < baselineSourceCount * 0.5) {
-        throw new Error(`[안전 차단기] 비정상적 데이터 급감 감지: 기존 기준 ${baselineSourceCount}건 중 ${newSourceCount}건만 감지되어 저장이 긴급 차단되었습니다.`);
-      }
-      if (baselineCustomCount >= 10 && newCustomCount < baselineCustomCount * 0.5) {
-        throw new Error(`[안전 차단기] 커스텀 일정 급감 감지: 기존 기준 ${baselineCustomCount}건 중 ${newCustomCount}건만 감지되어 저장이 긴급 차단되었습니다.`);
-      }
-
-      // 4) 연결 일정(linkedScheduleIds) 보유 건수 급감 차단 (DEF-02: sourceOverrides + customSchedules 통합 집계)
-      let remoteLinkCount = 0;
-      if (remoteOverrides && typeof remoteOverrides === 'object') {
-        if (remoteOverrides.sourceOverrides && typeof remoteOverrides.sourceOverrides === 'object') {
-          Object.values(remoteOverrides.sourceOverrides).forEach(v => {
-            if (v && Array.isArray(v.linkedScheduleIds) && v.linkedScheduleIds.length > 0) remoteLinkCount++;
-          });
-        }
-        if (remoteOverrides.customSchedules && typeof remoteOverrides.customSchedules === 'object') {
-          Object.values(remoteOverrides.customSchedules).forEach(v => {
-            if (v && Array.isArray(v.linkedScheduleIds) && v.linkedScheduleIds.length > 0) remoteLinkCount++;
-          });
-        }
-      }
-
-      let localLinkCount = 0;
-      if (appliedOverrides) {
-        if (appliedOverrides.modified) {
-          Object.values(appliedOverrides.modified).forEach(v => {
-            if (v && Array.isArray(v.linkedScheduleIds) && v.linkedScheduleIds.length > 0) localLinkCount++;
-          });
-        }
-        if (Array.isArray(appliedOverrides.created)) {
-          appliedOverrides.created.forEach(v => {
-            if (v && Array.isArray(v.linkedScheduleIds) && v.linkedScheduleIds.length > 0) localLinkCount++;
-          });
-        }
-      }
-
-      const baselineLinkCount = Math.max(remoteLinkCount, localLinkCount);
-
-      let newLinkCount = 0;
-      Object.values(sourceOverrides).forEach(v => {
-        if (v && Array.isArray(v.linkedScheduleIds) && v.linkedScheduleIds.length > 0) newLinkCount++;
-      });
-      Object.values(customSchedules).forEach(v => {
-        if (v && Array.isArray(v.linkedScheduleIds) && v.linkedScheduleIds.length > 0) newLinkCount++;
-      });
-
-      if (baselineLinkCount >= 30 && newLinkCount < baselineLinkCount * 0.7) {
-        throw new Error(`[안전 차단기] 연결 일정 급감 감지: 기존 ${baselineLinkCount}개 연결 중 ${newLinkCount}개만 감지되어 저장이 긴급 차단되었습니다.`);
-      }
-      if (baselineLinkCount >= 10 && baselineLinkCount < 30 && newLinkCount < baselineLinkCount * 0.5) {
-        throw new Error(`[안전 차단기] 연결 일정 소규모 급감 감지: 기존 ${baselineLinkCount}개 연결 중 ${newLinkCount}개만 감지되어 저장이 긴급 차단되었습니다.`);
-      }
-      if (baselineLinkCount >= 5 && baselineLinkCount < 10 && newLinkCount < 3) {
-        throw new Error(`[안전 차단기] 연결 일정 전멸 위험 감지: 기존 ${baselineLinkCount}개 연결 중 ${newLinkCount}개만 감지되어 저장이 긴급 차단되었습니다.`);
-      }
-      return true;
-    }
-
+  runner.test('Runtime Circuit Breaker: 원격 실패 시 로컬 baseOverrides 기준선 Fail-Closed 검증', () => {
     // 시나리오 1: 원격 조회 실패(null) 상태에서 로컬에 500건 있었는데 버그로 0건 저장 시도 -> Fail-Closed 차단!
     let blocked1 = false;
     try {
-      const mockApplied = {
-        modified: Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`item_${i}`, { title: `T${i}` }])),
-        deleted: new Set()
+      const mockBase = {
+        ...createEmptyOverridesV2(),
+        sourceOverrides: Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`mnet_${i}`, { title: `T${i}` }]))
       };
-      evaluateCircuitBreaker(null, mockApplied, {}, {});
+      evaluateCircuitBreaker(null, mockBase, {}, {});
     } catch (e) {
       if (e.message.includes('안전 차단기')) blocked1 = true;
     }
@@ -276,12 +210,12 @@ export async function run() {
     // 시나리오 2: 소규모 데이터셋 (50건)에서 20건으로 50% 초과 급감 -> 차단!
     let blocked2 = false;
     try {
-      const mockApplied = {
-        modified: Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`item_${i}`, { title: `T${i}` }])),
-        deleted: new Set()
+      const mockBase = {
+        ...createEmptyOverridesV2(),
+        sourceOverrides: Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`mnet_${i}`, { title: `T${i}` }]))
       };
-      const newSource = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`item_${i}`, { title: `T${i}` }]));
-      evaluateCircuitBreaker(null, mockApplied, newSource, {});
+      const newSource = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`mnet_${i}`, { title: `T${i}` }]));
+      evaluateCircuitBreaker(null, mockBase, newSource, {});
     } catch (e) {
       if (e.message.includes('안전 차단기')) blocked2 = true;
     }
@@ -290,31 +224,29 @@ export async function run() {
     // 시나리오 3: 커스텀 일정 20건 중 5건으로 급감 -> 차단!
     let blocked3 = false;
     try {
-      const mockApplied = {
-        modified: {},
-        deleted: new Set(),
-        created: Array.from({ length: 20 }, (_, i) => ({ id: `custom_${i}` }))
+      const mockBase = {
+        ...createEmptyOverridesV2(),
+        customSchedules: Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`custom_${i}`, { id: `custom_${i}` }]))
       };
       const newCustom = Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`custom_${i}`, { id: `custom_${i}` }]));
-      evaluateCircuitBreaker(null, mockApplied, {}, newCustom);
+      evaluateCircuitBreaker(null, mockBase, {}, newCustom);
     } catch (e) {
       if (e.message.includes('안전 차단기')) blocked3 = true;
     }
     assert(blocked3, '커스텀 일정이 20건 중 5건으로 급감할 때 차단되어야 합니다.');
 
-    // 시나리오 4 (SEC-02 & DEF-01): evaluateCircuitBreaker 호출로 연결 일정 소규모(10~29건) 구간 급감 차단 실질 검증
+    // 시나리오 4 (SEC-02 & DEF-01): 연결 일정 소규모(10~29건) 구간 급감 차단 실질 검증
     let blocked4 = false;
     try {
-      const mockApplied = {
-        modified: Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`item_${i}`, { linkedScheduleIds: ['sub_1'] }])),
-        deleted: new Set()
+      const mockBase = {
+        ...createEmptyOverridesV2(),
+        sourceOverrides: Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`mnet_${i}`, { linkedScheduleIds: ['blip_1'] }]))
       };
-      // 전체 소스 건수는 20건 유지하되, 링크만 20개 중 5개로 급감한 경우 -> 50% 미만이므로 차단되어야 함
       const newSource = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [
-        `item_${i}`,
-        i < 5 ? { linkedScheduleIds: ['sub_1'] } : { title: '제목만 수정' }
+        `mnet_${i}`,
+        i < 5 ? { linkedScheduleIds: ['blip_1'] } : { title: '제목만 수정' }
       ]));
-      evaluateCircuitBreaker(null, mockApplied, newSource, {});
+      evaluateCircuitBreaker(null, mockBase, newSource, {});
     } catch (e) {
       if (e.message.includes('안전 차단기') && e.message.includes('연결 일정')) blocked4 = true;
     }
@@ -325,12 +257,11 @@ export async function run() {
     try {
       const mockRemote = {
         sourceOverrides: {},
-        customSchedules: Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`custom_${i}`, { linkedScheduleIds: ['sub_1'] }]))
+        customSchedules: Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`custom_${i}`, { linkedScheduleIds: ['blip_1'] }]))
       };
-      // 커스텀 일정 건수는 15건 유지하되, 링크만 15개 중 3개로 급감한 경우 -> 50% 미만이므로 차단되어야 함!
       const newCustom = Object.fromEntries(Array.from({ length: 15 }, (_, i) => [
         `custom_${i}`,
-        i < 3 ? { linkedScheduleIds: ['sub_1'] } : { id: `custom_${i}` }
+        i < 3 ? { linkedScheduleIds: ['blip_1'] } : { id: `custom_${i}` }
       ]));
       evaluateCircuitBreaker(mockRemote, null, {}, newCustom);
     } catch (e) {
@@ -361,11 +292,20 @@ export async function run() {
       '동일 링크라도 editLinked.length > 0 안전망으로 diff에 보존되어야 합니다.'
     );
 
-    // 2) mergedDeleted Canonical 접두사 가드 검증 (SEC-03)
+    // 2) sourceOverrides Canonical 접두사 가드 검증 (SEC-03)
     assert(
-      opsCode.includes('validIdPrefixRegex') && opsCode.includes('/^(custom_|blip_|mnet_|yt_)/'),
-      'mergedDeleted 순회 시 Canonical 접두사(/^(custom_|blip_|mnet_|yt_)/) 검증 가드가 존재해야 합니다. (SEC-03)'
+      opsStateCode.includes('CANONICAL_ID_PREFIX_REGEX') || opsStateCode.includes('/^(custom_|blip_|mnet_|yt_)/'),
+      'ops-state.js에 Canonical 접두사(/^(custom_|blip_|mnet_|yt_)/) 검증 가드가 존재해야 합니다. (SEC-03)'
     );
+    const normalizedSec = normalizeOverridesV2({
+      version: '2.0.0',
+      sourceOverrides: {
+        '2026-05-01_가상키': { isDeleted: true },
+        mnet_valid1: { isDeleted: true }
+      }
+    });
+    assert.strictEqual(normalizedSec.sourceOverrides['2026-05-01_가상키'], undefined);
+    assert.strictEqual(normalizedSec.sourceOverrides.mnet_valid1?.isDeleted, true);
   });
 
   return runner.summary();

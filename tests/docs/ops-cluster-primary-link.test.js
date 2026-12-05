@@ -6,6 +6,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { TestRunner, assert } from '../test-helper.js';
 import { determineClusterPrimary, buildScheduleClusterTransitive } from '../../docs/shared/schedule-core.js';
+import { normalizeOverridesV2, isValidScheduleItem } from '../../docs/shared/ops-state.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -258,17 +259,39 @@ export async function run() {
   });
 
   runner.test('Audit Hardening: Gist sourceOverrides Sanitization & Inbound Schema Validation (DEFECT-03, 04)', () => {
-    // sourceOverrides 키 정제 확인
-    assert(opsJs.includes("if (!dKey || typeof dKey !== 'string' || !dKey.trim()) return;"),
-      'sourceOverrides 삭제 키에 Falsy/공백 유입 방어 가드가 존재해야 합니다.');
-    assert(opsJs.includes("if (!mKey || typeof mKey !== 'string' || !mKey.trim()) return;"),
-      'sourceOverrides 수정 키에 Falsy/공백 유입 방어 가드가 존재해야 합니다.');
+    assert(
+      opsJs.includes("from './shared/ops-state.js'") &&
+      opsJs.includes('normalizeOverridesV2') &&
+      opsJs.includes('isValidScheduleItem'),
+      'docs/ops.js는 ./shared/ops-state.js의 normalizeOverridesV2 및 isValidScheduleItem을 사용해야 합니다.'
+    );
 
-    // baseItems 및 customSchedules 스키마 검증 필터 확인
-    assert(opsJs.includes('.filter(isValidScheduleItem).map('),
-      'baseItems 수집 시 isValidScheduleItem 필터가 적용되어야 합니다.');
-    assert(opsJs.includes('if (!c || !isValidScheduleItem(c)) return;'),
-      'customSchedules 파싱 시 isValidScheduleItem 검증이 적용되어야 합니다.');
+    const sanitized = normalizeOverridesV2({
+      version: '2.0.0',
+      sourceOverrides: {
+        '   ': { isDeleted: true },
+        '2026-05-01_가상키': { isDeleted: true },
+        custom_260501_abc123: { isDeleted: true },
+        blip_100: { isDeleted: true }
+      },
+      customSchedules: {
+        broken_item: { id: 'custom_broken', title: '', startTime: 'invalid' },
+        custom_260501_valid1: { id: 'custom_260501_valid1', title: '정상', startTime: '2026-05-01T10:00:00+09:00' }
+      }
+    });
+
+    assert.deepStrictEqual(
+      Object.keys(sanitized.sourceOverrides),
+      ['blip_100'],
+      'sourceOverrides에는 Falsy/공백/가상키/custom_ 키가 유입되지 않아야 합니다.'
+    );
+    assert.deepStrictEqual(
+      Object.keys(sanitized.customSchedules),
+      ['custom_260501_valid1'],
+      'customSchedules 파싱 시 isValidScheduleItem 스키마 검증이 적용되어야 합니다.'
+    );
+    assert.strictEqual(isValidScheduleItem({ id: 'blip_1', title: '정상', startTime: '2026-05-01T10:00:00+09:00' }), true);
+    assert.strictEqual(isValidScheduleItem({ title: '', startTime: 'invalid' }), false);
   });
 
   return runner.summary();

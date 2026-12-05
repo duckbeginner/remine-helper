@@ -43,6 +43,7 @@ import { run as runPureRawMasterTest } from './data-hub/pure-raw-master.test.js'
 import { run as runYearPartitionTest } from './data-hub/year-partition.test.js';
 
 // 4. 웹 배포 문서 및 Ops 포털 테스트 (통합 엔진 & UI/DOM & 검수 격리)
+import { run as runOpsStateTest } from './docs/ops-state.test.js';
 import { run as runOpsEngineTest } from './docs/ops-engine.test.js';
 import { run as runOpsUiDomTest } from './docs/ops-ui-dom.test.js';
 import { run as runOpsUserInspectorTest } from './docs/ops-user-inspector.test.js';
@@ -167,6 +168,7 @@ async function main() {
   console.log("==================================================");
 
   const docsSuites = [
+    runOpsStateTest,
     runOpsEngineTest,
     runOpsUiDomTest,
     runOpsUserInspectorTest,

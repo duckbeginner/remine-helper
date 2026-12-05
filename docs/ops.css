@@ -1880,3 +1880,23 @@
         text-align: center;
       }
     }
+
+    .badge-multiday {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: rgba(16, 185, 129, 0.16);
+      color: #6ee7b7;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      flex-shrink: 0;
+    }
+
+    .ongoing-group-header {
+      color: #6ee7b7;
+      border-left: 3px solid #10b981;
+      padding-left: 8px;
+    }

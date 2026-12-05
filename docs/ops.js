@@ -7,6 +7,21 @@ import {
   determineClusterPrimary,
   synthesizeCluster
 } from './shared/schedule-core.js';
+import {
+  createEmptyOverridesV2,
+  cloneOverridesV2,
+  isValidScheduleItem,
+  normalizeOverridesV2,
+  deriveSchedules,
+  computeStagingSummary,
+  applyEditToDraft,
+  toggleClusterDeleteInDraft,
+  restoreScheduleToMasterInDraft,
+  unlinkPairInDraft,
+  setClusterPrimaryInDraft,
+  evaluateCircuitBreaker,
+  mergeOverrides3Way
+} from './shared/ops-state.js';
 
     // 토스트 알림 헬퍼
     function showToast(msg, duration = 2400) {
@@ -140,65 +155,33 @@ import {
       '포스터 이벤트', '사인 이벤트', '싸인 이벤트', '이벤트 안내', '안내 (Notice)', '빅크', 'BIGC', '응모 이벤트', '증정 이벤트', '특전 이벤트', '구매자 이벤트', '럭키드로우', '럭드'
     ];
 
-    let currentFilterRules = {
+    const DEFAULT_FILTER_RULES = {
       enabled: true,
       excludeShorts: true,
       excludeTypes: [],
       excludeChannels: [],
       excludeKeywords: [...DEFAULT_EXCLUDE_KEYWORDS]
     };
-    let pendingFilterRules = null;
 
-    // Gist에 이미 영구 저장된 오버라이드 데이터 (서버 상태)
-    let appliedOverrides = {
-      modified: {},
-      deleted: new Set(),
-      created: [],
-      deletedLinks: {}
-    };
+    // v2.0 단일 상태 모델: 읽기 전용 masterItems + baseOverrides(Gist 확정본) + draftOverrides(미저장 편집본)
+    let baseOverrides = createEmptyOverridesV2(DEFAULT_FILTER_RULES);
+    let draftOverrides = createEmptyOverridesV2(DEFAULT_FILTER_RULES);
 
-    // 현재 화면에서 사용자가 변경하여 [저장 적용]을 눌러야 할 스테이징 데이터
-    let pendingOverrides = {
-      modified: {},
-      deleted: new Set(),
-      created: [],
-      restoredModified: new Set()
-    };
-
-    // 3-Way 병합 충돌 판별을 위한 초기 로드 시점의 기준 스냅샷 (Base State)
-    let baseOverridesSnapshot = null;
-
-    function updateBaseOverridesSnapshot(source) {
-      if (!source) {
-        baseOverridesSnapshot = { modified: {}, deleted: new Set(), created: [] };
-        return;
-      }
-      baseOverridesSnapshot = {
-        modified: JSON.parse(JSON.stringify(source.modified || {})),
-        deleted: new Set(source.deleted || []),
-        created: JSON.parse(JSON.stringify(source.created || []))
-      };
+    function getActiveFilterRules() {
+      return draftOverrides.filterRules || DEFAULT_FILTER_RULES;
     }
 
-    // 파이프라인 수집기 운영 모드 설정 ('auto' | 'review')
-    let currentPipelineConfig = {
-      mode: 'auto',
-      approvedScheduleIds: []
-    };
-    let basePipelineConfigSnapshot = {
-      mode: 'auto',
-      approvedScheduleIds: []
-    };
-
-    function updateBasePipelineConfigSnapshot(source) {
-      if (!source) {
-        basePipelineConfigSnapshot = { mode: 'auto', approvedScheduleIds: [] };
-        return;
+    function getActivePipelineConfig() {
+      if (!draftOverrides.pipelineConfig) {
+        draftOverrides.pipelineConfig = { mode: 'auto', approvedScheduleIds: [] };
       }
-      basePipelineConfigSnapshot = {
-        mode: source.mode || 'auto',
-        approvedScheduleIds: Array.isArray(source.approvedScheduleIds) ? [...source.approvedScheduleIds] : []
-      };
+      return draftOverrides.pipelineConfig;
+    }
+
+    function syncDerivedSchedules() {
+      allSchedules = deriveSchedules(rawBaseSchedules, draftOverrides);
+      window.allSchedules = allSchedules;
+      return allSchedules;
     }
 
     const GIST_ID = '44b49b328233ef6157499debe03f165c';
@@ -363,16 +346,6 @@ import {
       return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')} (${days[d.getDay()]})`;
     }
 
-    function normalizeTitle(title) {
-      if (!title) return '';
-      return String(title)
-        .replace(/[\u{1F300}-\u{1F9FF}]|[\u{1F600}-\u{1F64F}]|[\u{1F680}-\u{1F6FF}]|[\u{2600}-\u{26FF}]|[\u{2700}-\u{27BF}]|[\u{1F1E6}-\u{1F1FF}]|[\u{1F900}-\u{1F9FF}]|[\u{1FA00}-\u{1FA6F}]|[\u{1FA70}-\u{1FAFF}]/gu, '')
-        .replace(/[<>[\]{}()_!?,.~`'"•\-/:;|+=]/g, ' ')
-        .toLowerCase()
-        .replace(/\s+/g, '')
-        .trim();
-    }
-
     function escapeHtml(str) {
       if (str === null || str === undefined) return '';
       return String(str)
@@ -397,137 +370,34 @@ import {
       return '';
     }
 
-    // 연쇄 수정 체인 추적 및 최신 속성 통합 (A -> B -> C)
-    function resolveModifiedChain(modifiedMap) {
-      if (!modifiedMap || typeof modifiedMap !== 'object') return {};
-      const resolved = {};
-      Object.keys(modifiedMap).forEach(k => {
-        resolved[k] = { ...modifiedMap[k] };
-      });
-      return resolved;
+    function formatMultiDayRangeBadge(item) {
+      if (!item || !item.startTime || !item.endTime) return '';
+      const sMs = Date.parse(item.startTime);
+      const eMs = Date.parse(item.endTime);
+      if (Number.isNaN(sMs) || Number.isNaN(eMs) || eMs <= sMs) return '';
+      const sYmd = formatDateYMD(getKstDate(item.startTime));
+      const eYmd = formatDateYMD(getKstDate(item.endTime));
+      if (!sYmd || !eYmd || sYmd === eYmd) return '';
+      const sLabel = `${sYmd.slice(5, 7)}.${sYmd.slice(8, 10)}`;
+      const eLabel = `${eYmd.slice(5, 7)}.${eYmd.slice(8, 10)}`;
+      return `<span class="badge-multiday" title="다일 일정 기간">📅 ${sLabel} ~ ${eLabel}</span>`;
     }
 
-    // [스키마 유효성 검증기] 유령/껍데기 일정 진입 원천 차단 (최소 필수 3대 속성 검증)
-    function isValidScheduleItem(item) {
-      if (!item || typeof item !== 'object') return false;
-      if (!item.id || typeof item.id !== 'string') return false;
-      if (!item.title || typeof item.title !== 'string' || !item.title.trim()) return false;
-      if (!item.startTime || isNaN(new Date(item.startTime).getTime())) return false;
-      return true;
-    }
-
-    // 고유 ID 불일치 방어 가드: mod에 지정된 ID가 다른 소스의 고유 ID인 경우 매칭 차단
-    const isIdMismatch = (mod, item) => {
-      if (!mod || !mod.id || !item || !item.id) return false;
-      return mod.id !== item.id && /^(blip_|mnet_|yt_|custom_)/.test(String(mod.id));
-    };
-
-    // 아이템과 일치하는 오버라이드 객체 검색 (Canonical ID 단일화 매칭)
-    function findMatchingOverride(item, modifiedMap) {
-      if (!item || !modifiedMap) return null;
-      if (item.id && modifiedMap[item.id] && !isIdMismatch(modifiedMap[item.id], item)) {
-        return modifiedMap[item.id];
-      }
-      if (item._originKey && modifiedMap[item._originKey] && !isIdMismatch(modifiedMap[item._originKey], item)) {
-        return modifiedMap[item._originKey];
-      }
-      const sKey = getScheduleKey(item);
-      if (sKey && modifiedMap[sKey] && !isIdMismatch(modifiedMap[sKey], item)) {
-        return modifiedMap[sKey];
-      }
-      return null;
-    }
-
-    // v2.0 Gist 오버라이드 JSON 데이터를 브라우저 메모리(appliedOverrides) 구조로 단일 정규화 파싱
-    function parseOverridesV2IntoMemory(overridesJson) {
-      const memory = { modified: {}, deleted: new Set(), created: [], deletedLinks: {} };
-      if (!overridesJson || typeof overridesJson !== 'object') return memory;
-
-      // 1. filterRules 파싱
-      if (overridesJson.filterRules && Array.isArray(overridesJson.filterRules.excludeKeywords)) {
-        currentFilterRules = {
-          enabled: overridesJson.filterRules.enabled !== false,
-          excludeShorts: overridesJson.filterRules.excludeShorts !== false,
-          excludeTypes: Array.isArray(overridesJson.filterRules.excludeTypes) ? [...overridesJson.filterRules.excludeTypes] : [],
-          excludeChannels: Array.isArray(overridesJson.filterRules.excludeChannels) ? [...overridesJson.filterRules.excludeChannels] : [],
-          excludeKeywords: [...overridesJson.filterRules.excludeKeywords]
-        };
-      }
-
-      // 2. v2.0 customSchedules 로드 (고유 id 최우선 식별 및 필수 스키마 검증)
-      if (overridesJson.customSchedules && typeof overridesJson.customSchedules === 'object') {
-        Object.values(overridesJson.customSchedules).forEach(c => {
-          if (!c || !isValidScheduleItem(c)) return;
-          const isDel = Boolean(c.isDeleted);
-          const cId = c.id || getScheduleKey(c);
-          if (isDel) {
-            memory.deleted.add(cId);
-            if (c.id) memory.deleted.add(c.id);
-          }
-          if (!memory.created.some(x => (x.id && c.id && x.id === c.id) || (x.title === c.title && x.startTime === c.startTime))) {
-            memory.created.push({ ...c, id: cId, _isCustom: true, _isDeleted: isDel });
+    function ensureMasterBaselineForMutation() {
+      if (rawBaseSchedules.length === 0 && Array.isArray(allSchedules) && allSchedules.length > 0) {
+        rawBaseSchedules = allSchedules
+          .filter(s => s && !s._isCustom && !String(s.id || '').startsWith('custom_'))
+          .map(s => ({ ...s }));
+        window.rawBaseSchedules = rawBaseSchedules;
+        allSchedules.forEach(s => {
+          if (s && (s._isCustom || String(s.id || '').startsWith('custom_')) && s.id && !draftOverrides.customSchedules[s.id]) {
+            draftOverrides.customSchedules[s.id] = { ...s, _isCustom: true, isDeleted: Boolean(s._isDeleted || s.isDeleted) };
           }
         });
       }
-
-      // 3. v2.0 sourceOverrides 로드
-      if (overridesJson.sourceOverrides && typeof overridesJson.sourceOverrides === 'object') {
-        Object.entries(overridesJson.sourceOverrides).forEach(([sId, sVal]) => {
-          if (!sVal) return;
-          if (sVal.isDeleted) {
-            memory.deleted.add(sId);
-            if (sVal.id) memory.deleted.add(sVal.id);
-            if (Array.isArray(sVal.linkedScheduleIds) && sVal.linkedScheduleIds.length > 0) {
-              const normalized = normalizeLinkedScheduleIds(sVal.linkedScheduleIds, sId);
-              if (normalized.length > 0) {
-                memory.deletedLinks[sId] = normalized;
-              }
-            }
-          } else {
-            memory.modified[sId] = sVal;
-          }
-        });
-      }
-
-      // 4. v1.0 레거시 호환 deleted 로드
-      if (Array.isArray(overridesJson.deleted)) {
-        overridesJson.deleted.forEach(k => memory.deleted.add(k));
-      }
-
-      // 5. v1.0 레거시 호환 modified 로드
-      if (overridesJson.modified && typeof overridesJson.modified === 'object') {
-        const resolved = resolveModifiedChain(overridesJson.modified);
-        memory.modified = { ...resolved, ...memory.modified };
-        // modified 내 _isCustom 격리 항목 자동 구출 -> created로 편입
-        Object.entries(memory.modified).forEach(([mKey, mVal]) => {
-          if (mVal && mVal._isCustom) {
-            if (!memory.created.some(c => (c.id && c.id === mKey) || getScheduleKey(c) === mKey || c.title === mVal.title)) {
-              memory.created.push({ ...mVal, id: mVal.id || mKey, _originKey: mKey, _isCustom: true });
-            }
-          }
-        });
-      }
-
-      // 6. v1.0 레거시 호환 created 로드
-      if (Array.isArray(overridesJson.created)) {
-        overridesJson.created.forEach(c => {
-          if (!c) return;
-          const isDel = Boolean(c.isDeleted);
-          const cId = c.id || getScheduleKey(c);
-          if (isDel) {
-            memory.deleted.add(cId);
-            if (c.id) memory.deleted.add(c.id);
-          }
-          if (!memory.created.some(x => (x.id && c.id && x.id === c.id) || (x.title === c.title && x.startTime === c.startTime))) {
-            memory.created.push({ ...c, id: cId, _isCustom: true, _isDeleted: isDel });
-          }
-        });
-      }
-
-      return memory;
     }
 
-    // 데이터 로드 (기본 스케줄 + 기존 Gist 오버라이드 실시간 병합)
+    // 데이터 로드 (기본 스케줄 + 기존 Gist 오버라이드 단일 상태 모델 결합)
     async function loadSchedules() {
       const container = document.getElementById('scheduleListContainer');
       container.innerHTML = `
@@ -581,8 +451,6 @@ import {
         window.rawBaseSchedules = rawBaseSchedules;
 
         // 2. schedule-overrides.json 로드 (Gist API 우선 조회로 CDN 캐시 0% 실시간 최신본 획득)
-        appliedOverrides = { modified: {}, deleted: new Set(), created: [] };
-
         let overridesJson = null;
         if (token) {
           try {
@@ -624,191 +492,16 @@ import {
           }
         }
 
-        // 2-1. v2.0 통합 파서로 appliedOverrides 확정 및 기준 스냅샷 갱신
-        appliedOverrides = parseOverridesV2IntoMemory(overridesJson);
-        updateBaseOverridesSnapshot(appliedOverrides);
-
-        // 2-2. pipelineConfig 동기화 및 기준 스냅샷 갱신
-        if (overridesJson && overridesJson.pipelineConfig && typeof overridesJson.pipelineConfig === 'object') {
-          currentPipelineConfig = {
-            mode: overridesJson.pipelineConfig.mode || 'auto',
-            approvedScheduleIds: Array.isArray(overridesJson.pipelineConfig.approvedScheduleIds)
-              ? [...overridesJson.pipelineConfig.approvedScheduleIds]
-              : []
-          };
-        } else {
-          currentPipelineConfig = { mode: 'auto', approvedScheduleIds: [] };
-        }
-        updateBasePipelineConfigSnapshot(currentPipelineConfig);
+        // 2-1. 단일 v2.0 스키마 정규화 -> baseOverrides / draftOverrides 동기화
+        baseOverrides = normalizeOverridesV2(overridesJson, DEFAULT_FILTER_RULES);
+        draftOverrides = cloneOverridesV2(baseOverrides);
         updatePipelineModeUI();
 
-        // 삭제 판별 헬퍼 (Canonical ID 단일화 검사)
-        const checkIsDeleted = (item) => {
-          if (!item) return false;
-          if (item.id && appliedOverrides.deleted.has(item.id)) return true;
-          if (item._originKey && appliedOverrides.deleted.has(item._originKey)) return true;
-          const sKey = getScheduleKey(item);
-          if (sKey && appliedOverrides.deleted.has(sKey)) return true;
-          return false;
-        };
+        // 2-2. masterItems(rawBaseSchedules) + draftOverrides -> allSchedules 파생
+        syncDerivedSchedules();
 
-        // 3. baseItems에 appliedOverrides 병합 (안전 필드만 덮어쓰고 ID/Source 불변성 보장!)
-        const SAFE_OVERRIDE_FIELDS = ['title', 'startTime', 'endTime', 'isAllday', 'url', 'location', 'typeText', 'typeId', 'message', 'channel', 'thumbnail', 'isOfficialYoutube', 'starAttendees', 'isPrimary'];
-        allSchedules = baseItems.map(item => {
-          const itemCopy = { ...item };
-          const origSource = item.source;
-          let origId = item.id;
-          if (origId) {
-            origId = String(origId).trim();
-            if (origSource === 'mnet' && !origId.startsWith('mnet_')) {
-              origId = `mnet_${origId}`;
-            } else if (origSource === 'blip' && !origId.startsWith('blip_')) {
-              origId = `blip_${origId}`;
-            } else if (origSource === 'youtube' && !origId.startsWith('yt_')) {
-              origId = `yt_${origId}`;
-            }
-          }
-          itemCopy.id = origId;
-          itemCopy.source = origSource;
-          itemCopy._originKey = origId || getScheduleKey(itemCopy);
-
-          // Gist에 저장된 수정본이 있으면 실제 속성 덮어쓰기! (체인 반영 최신본 매칭)
-          const mod = findMatchingOverride(itemCopy, appliedOverrides.modified);
-          if (mod) {
-            SAFE_OVERRIDE_FIELDS.forEach(f => {
-              if (mod[f] !== undefined) {
-                if (f === 'starAttendees') itemCopy[f] = Array.isArray(mod[f]) ? [...mod[f]] : [];
-                else if (f === 'isPrimary') itemCopy[f] = Boolean(mod[f]);
-                else itemCopy[f] = mod[f];
-              }
-            });
-            if (mod.linkedScheduleIds !== undefined) {
-              itemCopy.linkedScheduleIds = normalizeLinkedScheduleIds(mod.linkedScheduleIds, origId || itemCopy.id);
-            }
-            itemCopy._isModified = true;
-          }
-          if (itemCopy.linkedScheduleIds) {
-            itemCopy.linkedScheduleIds = normalizeLinkedScheduleIds(itemCopy.linkedScheduleIds, origId || itemCopy.id);
-          }
-
-          // ID 및 Source 불변성 영구 보존
-          if (origId) itemCopy.id = origId;
-          if (origSource) itemCopy.source = origSource;
-          itemCopy._originKey = origId || getScheduleKey(itemCopy);
-
-          if (checkIsDeleted(itemCopy)) {
-            itemCopy._isDeleted = true;
-          }
-
-          return itemCopy;
-        });
-
-        // 4. Gist에 저장된 생성 항목 추가 (격리 구출 항목 포함)
-        appliedOverrides.created.forEach(c => {
-          const cCopy = { ...c, _isCustom: true };
-          const cKey = getScheduleKey(cCopy);
-          cCopy._originKey = cKey;
-          if (checkIsDeleted(cCopy)) {
-            cCopy._isDeleted = true;
-          }
-          if (!allSchedules.some(s => getScheduleKey(s) === cKey || (s.title === cCopy.title && s.startTime === cCopy.startTime))) {
-            allSchedules.unshift(cCopy);
-          }
-        });
-
-        // 4-1. Gist sourceOverrides에 등록되어 있으나 schedules.json에 누락된 서브 일정 및 숨김 일정 복원
-        if (overridesJson && overridesJson.sourceOverrides && typeof overridesJson.sourceOverrides === 'object') {
-          Object.entries(overridesJson.sourceOverrides).forEach(([k, v]) => {
-            if (!v) return;
-            if (!k || typeof k !== 'string' || !k.trim()) return;
-            // ⚠️ [가상키 유입 원천 차단] Canonical prefix 규격을 만족하지 않는 키(예: YYYY-MM-DD_제목)는 복원 차단
-            if (!/^(mnet_|blip_|yt_|custom_)/.test(k)) return;
-            const alreadyExists = allSchedules.some(s => (s.id && (s.id === k || s.id === v.id)) || (s._originKey && (s._originKey === k || s._originKey === v.id)) || getScheduleKey(s) === k);
-            if (!alreadyExists) {
-              // ⚠️ [스키마 유효성 검증] 유효한 제목과 시작일시가 없는 불완전 껍데기 조각(URL/채널만 있는 데이터)은 유령 일정 생성을 막기 위해 복원 제외!
-              const vCandidate = { ...v, id: v.id || k };
-              if (!isValidScheduleItem(vCandidate)) return;
-
-              // 동일 날짜 + 정규화 제목 일치 기존 일정이 이미 allSchedules에 존재하는지 확인 (동일 일정 중복 복원 차단)
-              const vDate = v.startTime ? formatDateYMD(new Date(v.startTime)) : '';
-              const vNorm = normalizeTitle(v.title || '');
-              const existingDuplicate = allSchedules.find(s => {
-                if (!s.startTime || !s.title) return false;
-                const sDate = formatDateYMD(new Date(s.startTime));
-                if (sDate !== vDate) return false;
-                const sNorm = normalizeTitle(s.title || '');
-                return sNorm === vNorm || (sNorm && vNorm && (sNorm.includes(vNorm) || vNorm.includes(sNorm)) && Math.min(sNorm.length, vNorm.length) >= 4);
-              });
-
-              if (existingDuplicate) {
-                if (v.isDeleted || appliedOverrides.deleted.has(k) || (v.id && appliedOverrides.deleted.has(v.id))) {
-                  existingDuplicate._isDeleted = true;
-                }
-                if (Array.isArray(v.linkedScheduleIds)) {
-                  existingDuplicate.linkedScheduleIds = Array.from(new Set([...(existingDuplicate.linkedScheduleIds || []), ...v.linkedScheduleIds]));
-                }
-                return;
-              }
-
-              const isBlip = String(k).startsWith('blip_') || (v.id && String(v.id).startsWith('blip_'));
-              const isMnet = String(k).startsWith('mnet_') || (v.id && String(v.id).startsWith('mnet_'));
-              const isYoutube = String(k).startsWith('yt_') || (v.id && String(v.id).startsWith('yt_'));
-              const sourceVal = v.source || (isBlip ? 'blip' : (isMnet ? 'mnet' : (isYoutube ? 'youtube' : 'custom')));
-
-              const resItem = {
-                ...v,
-                id: v.id || k,
-                _originKey: k,
-                title: v.title,
-                source: sourceVal,
-                _isDeleted: Boolean(v.isDeleted || appliedOverrides.deleted.has(k) || (v.id && appliedOverrides.deleted.has(v.id)))
-              };
-              if (!isValidScheduleItem(resItem)) return;
-              if (checkIsDeleted(resItem)) resItem._isDeleted = true;
-              allSchedules.push(resItem);
-            }
-          });
-        }
-
-        // 4-2. deleted 키 목록 중 YYYY-MM-DD_제목 형식으로 남아있는 숨김 일정 복원
-        appliedOverrides.deleted.forEach(dKey => {
-          const m = String(dKey).match(/^(\d{4}-\d{2}-\d{2})_(.+)$/);
-          if (m) {
-            const dateStr = m[1];
-            const titleStr = m[2];
-            const alreadyExists = allSchedules.some(s => (s.title === titleStr && s.startTime && s.startTime.startsWith(dateStr)) || (s.id && s.id === dKey));
-            if (!alreadyExists) {
-              allSchedules.push({
-                id: dKey,
-                _originKey: dKey,
-                title: titleStr,
-                startTime: `${dateStr}T00:00:00+09:00`,
-                endTime: `${dateStr}T00:00:00+09:00`,
-                isAllday: true,
-                typeText: '기타',
-                _isDeleted: true
-              });
-            }
-          }
-        });
-
-        // 4-3. 연관 일정(linkedScheduleIds) 상대방 서브 아이템 지능형 복원 및 메타데이터 상속
+        // 3. 연관 일정(linkedScheduleIds) 상대방 서브 아이템 보완 및 메타데이터 상속
         ensureLinkedSubItemsRestored();
-
-        // 5. 사용자가 현재 세션에서 아직 [저장 적용] 안 한 pendingOverrides도 화면에 임시 합성
-        Object.entries(pendingOverrides.modified).forEach(([pKey, pMod]) => {
-          const target = allSchedules.find(s => getScheduleKey(s) === pKey);
-          if (target) {
-            Object.assign(target, pMod);
-            target._isModified = true;
-          }
-        });
-        pendingOverrides.created.forEach(c => {
-          const cKey = getScheduleKey(c);
-          if (!allSchedules.some(s => getScheduleKey(s) === cKey)) {
-            allSchedules.unshift({ ...c, _originKey: cKey, _isCustom: true });
-          }
-        });
 
         renderSchedules();
         updateStagingBar();
@@ -830,7 +523,7 @@ import {
       const text = document.getElementById('pipelineModeText');
       if (!btn) return;
 
-      const mode = currentPipelineConfig.mode || 'auto';
+      const mode = getActivePipelineConfig().mode || 'auto';
       if (mode === 'review') {
         if (icon) icon.textContent = '🛡️';
         if (text) text.textContent = '관리자 검수';
@@ -853,10 +546,10 @@ import {
       const item = allSchedules.find(s => getScheduleKey(s) === key || (s.id && s.id === key) || s._originKey === key);
       if (!item) return;
 
-      currentPipelineConfig.approvedScheduleIds = currentPipelineConfig.approvedScheduleIds || [];
+      const pipelineCfg = getActivePipelineConfig();
       const targetId = item.id || key;
-      if (!currentPipelineConfig.approvedScheduleIds.includes(targetId)) {
-        currentPipelineConfig.approvedScheduleIds.push(targetId);
+      if (!pipelineCfg.approvedScheduleIds.includes(targetId)) {
+        pipelineCfg.approvedScheduleIds.push(targetId);
       }
       item._isPendingReview = false;
       updatePipelineModeUI();
@@ -898,7 +591,7 @@ import {
     // 스케줄 필터링 헬퍼
     function filterScheduleItems(items, options = {}) {
       const { monthStart, monthEnd, isSearching } = options;
-      const activeRules = pendingFilterRules || currentFilterRules;
+      const activeRules = getActiveFilterRules();
       const filterEnabled = activeRules.enabled !== false;
       const excludeShorts = activeRules.excludeShorts !== false;
       const excludeTypes = Array.isArray(activeRules.excludeTypes) ? activeRules.excludeTypes : [];
@@ -924,10 +617,13 @@ import {
 
         // 2. 카테고리 필터
         const itemKey = getScheduleKey(item);
+        const srcOv = draftOverrides.sourceOverrides || {};
+        const customMap = draftOverrides.customSchedules || {};
         const isItemDeleted = Boolean(
           item._isDeleted ||
-          (pendingOverrides && (pendingOverrides.deleted.has(itemKey) || (item.id && pendingOverrides.deleted.has(item.id)) || (item._originKey && pendingOverrides.deleted.has(item._originKey)))) ||
-          (appliedOverrides && (appliedOverrides.deleted.has(itemKey) || (item.id && appliedOverrides.deleted.has(item.id)) || (item._originKey && appliedOverrides.deleted.has(item._originKey))))
+          item.isDeleted ||
+          (srcOv[itemKey] && srcOv[itemKey].isDeleted) ||
+          (customMap[itemKey] && customMap[itemKey].isDeleted)
         );
 
         const isCorrupted = !item.startTime || !item.title || isNaN(new Date(item.startTime).getTime()) || Boolean(item._isCorrupted);
@@ -949,7 +645,7 @@ import {
         }
 
         // 4. 제외 필터 규칙 적용 (수정 중, 커스텀 일정, 삭제/숨김된 일정은 보호)
-        const isProtected = isItemDeleted || item._isCustom || (pendingOverrides && pendingOverrides.modified && (pendingOverrides.modified[item.id] || pendingOverrides.modified[itemKey])) || (appliedOverrides && appliedOverrides.modified && (appliedOverrides.modified[item.id] || appliedOverrides.modified[itemKey]));
+        const isProtected = isItemDeleted || item._isCustom || Boolean(srcOv[item.id] || srcOv[itemKey]);
 
         item._filterReason = null;
         if (!isProtected) {
@@ -1002,35 +698,38 @@ import {
       });
     }
 
-    // 날짜별 그룹 HTML 생성기
-    function renderScheduleGroupsHTML(filteredItems) {
+    // 날짜별 그룹 HTML 생성기 (다일 일정 월 경계 진행 중 그룹 + 기간 배지 지원)
+    function renderScheduleGroupsHTML(filteredItems, options = {}) {
       if (!filteredItems || filteredItems.length === 0) return '';
 
+      const { monthStart = null } = options;
       const renderedGlobalScheduleIds = new Set();
       const renderedPrimaryKeys = new Set();
+      const ongoingItems = [];
       const groups = {};
+
       filteredItems.forEach((item, index) => {
         const d = new Date(item.startTime);
+        const startT = d.getTime();
+        const endT = item.endTime ? new Date(item.endTime).getTime() : startT;
+        if (monthStart != null && !Number.isNaN(startT) && startT < monthStart && endT >= monthStart) {
+          ongoingItems.push({ item, originalIndex: index });
+          return;
+        }
         const ymd = formatDateYMD(d);
         if (!groups[ymd]) groups[ymd] = [];
         groups[ymd].push({ item, originalIndex: index });
       });
 
       const todayYMD = formatDateYMD(new Date());
-      let html = '';
+      const pipelineCfg = getActivePipelineConfig();
+      const baseSrcOv = baseOverrides.sourceOverrides || {};
+      const draftSrcOv = draftOverrides.sourceOverrides || {};
+      const baseCustomMap = baseOverrides.customSchedules || {};
+      const draftCustomMap = draftOverrides.customSchedules || {};
 
-      Object.keys(groups).sort().forEach(ymd => {
-        const groupItems = groups[ymd];
-        const dateObj = new Date(ymd + 'T00:00:00');
-        const isToday = ymd === todayYMD;
-
-        html += `
-          <div class="date-group">
-            <div class="date-header ${isToday ? 'today' : ''}">
-              ${formatDisplayDate(dateObj)} ${isToday ? '• 오늘' : ''}
-            </div>
-        `;
-
+      const renderGroupItems = (groupItems) => {
+        let groupHtml = '';
         groupItems.sort((a, b) => {
           const tA = a.item.startTime ? new Date(a.item.startTime).getTime() : 0;
           const tB = b.item.startTime ? new Date(b.item.startTime).getTime() : 0;
@@ -1068,10 +767,12 @@ import {
           let subItems = cluster.filter(c => c !== primaryItem);
 
           const key = getScheduleKey(primaryItem);
-          const isDeleted = pendingOverrides.deleted.has(key) || primaryItem._isDeleted;
-          const isPendingMod = Boolean(pendingOverrides.modified[key]);
-          const isSavedMod = Boolean(primaryItem._isModified);
+          const isDeleted = Boolean(primaryItem._isDeleted || primaryItem.isDeleted);
           const isCustom = Boolean(primaryItem._isCustom);
+          const isPendingMod = isCustom
+            ? JSON.stringify(baseCustomMap[key] || null) !== JSON.stringify(draftCustomMap[key] || null)
+            : JSON.stringify(baseSrcOv[key] || null) !== JSON.stringify(draftSrcOv[key] || null);
+          const isSavedMod = Boolean(primaryItem._isModified || draftSrcOv[key]);
           const rawListForCard = (Array.isArray(rawBaseSchedules) && rawBaseSchedules.length > 0) ? rawBaseSchedules : (window.rawBaseSchedules || []);
           const hasRawOriginal = !isCustom && Array.isArray(rawListForCard) && rawListForCard.some(b =>
             (b.id && (b.id === key || b.id === primaryItem.id || b.id === primaryItem._originKey)) ||
@@ -1106,8 +807,8 @@ import {
             stateBadge = '<span class="state-badge badge-new-collected" title="새로 수집된 일정">✨ NEW</span> ' + stateBadge;
           }
 
-          const isApproved = (currentPipelineConfig.approvedScheduleIds || []).includes(primaryItem.id || key);
-          const isPendingReview = !isDeleted && !isApproved && (Boolean(primaryItem._isPendingReview) || (currentPipelineConfig.mode === 'review' && !primaryItem._isCustom && !isSavedMod && !isPendingMod));
+          const isApproved = (pipelineCfg.approvedScheduleIds || []).includes(primaryItem.id || key);
+          const isPendingReview = !isDeleted && !isApproved && (Boolean(primaryItem._isPendingReview) || (pipelineCfg.mode === 'review' && !primaryItem._isCustom && !isSavedMod && !isPendingMod));
           if (isPendingReview) {
             statusClass += ' status-pending-review';
             stateBadge = '<span class="state-badge badge-pending-review" style="background:rgba(245, 158, 11, 0.2); color:#fbbf24; border:1px solid rgba(245, 158, 11, 0.4); margin-right:4px;" title="관리자 검수 모드: 승인 전까지 사용자에게 배포되지 않습니다">🛡️ 검수 대기</span>' + stateBadge;
@@ -1158,17 +859,19 @@ import {
             }
           }
 
+          const multiDayBadge = formatMultiDayRangeBadge(primaryItem);
           const safeKey = escapeHtml(key);
           const safeKeyJs = key.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 
           // ① [UI 개선 1] 숨김(삭제) 처리된 일정: 1줄 얇은 컴팩트 카드로 표시
           if (isDeleted) {
-            html += `
+            groupHtml += `
               <div class="schedule-card schedule-card-compact schedule-card-compact-deleted status-excluded" data-key="${safeKey}" onclick="openDetailModalByKey('${safeKeyJs}')" style="cursor: pointer; padding: 6px 12px; margin-bottom: 6px;">
                 <div class="compact-row" style="display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 8px;">
                   <div class="compact-main" style="display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; overflow: hidden;">
                     <span class="state-badge badge-del" style="flex-shrink: 0;">숨김됨</span>
                     <span class="type-badge ${typeBadgeClass}" style="flex-shrink: 0; font-size: 10px; padding: 1px 6px;">${escapeHtml(type)}</span>
+                    ${multiDayBadge}
                     <span class="key-badge" onclick="copyScheduleId('${safeKeyJs}', event)" title="클릭하여 키 복사" style="font-family: monospace; font-size: 9.5px; padding: 1px 5px; border-radius: 4px; background: rgba(255,255,255,0.08); color: #38bdf8; border: 1px solid rgba(56,189,248,0.25); cursor: pointer; flex-shrink: 0;">🔑 ${escapeHtml(key)}</span>
                     <span class="compact-title" style="font-size: 12.5px; font-weight: 500; color: var(--text-muted); text-decoration: line-through; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(primaryItem.title)}</span>
                     ${primaryItem.location ? `<span style="font-size: 10px; color: var(--text-muted); flex-shrink: 0;">📍 ${escapeHtml(primaryItem.location)}</span>` : ''}
@@ -1186,12 +889,13 @@ import {
 
           // ⑤ [UI 개선 5] 자동 제외 필터된 일정: 숨김 일정처럼 1줄 컴팩트 표시 + [🚫 필터: 사유] 뱃지 (복구 대신 사유 표시)
           if (primaryItem._filterReason) {
-            html += `
+            groupHtml += `
               <div class="schedule-card schedule-card-compact schedule-card-compact-filtered status-filtered" data-key="${safeKey}" onclick="openDetailModalByKey('${safeKeyJs}')" style="cursor: pointer; padding: 6px 12px; margin-bottom: 6px; opacity: 0.85;">
                 <div class="compact-row" style="display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 8px;">
                   <div class="compact-main" style="display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; overflow: hidden;">
                     <span class="state-badge badge-filtered" style="flex-shrink: 0; background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); font-size: 10px; font-weight: 600; padding: 2px 6px; border-radius: 4px;">🚫 필터: ${escapeHtml(primaryItem._filterReason)}</span>
                     <span class="type-badge ${typeBadgeClass}" style="flex-shrink: 0; font-size: 10px; padding: 1px 6px;">${escapeHtml(type)}</span>
+                    ${multiDayBadge}
                     <span class="key-badge" onclick="copyScheduleId('${safeKeyJs}', event)" title="클릭하여 키 복사" style="font-family: monospace; font-size: 9.5px; padding: 1px 5px; border-radius: 4px; background: rgba(255,255,255,0.08); color: #38bdf8; border: 1px solid rgba(56,189,248,0.25); cursor: pointer; flex-shrink: 0;">🔑 ${escapeHtml(key)}</span>
                     <span class="compact-title" style="font-size: 12.5px; font-weight: 500; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(primaryItem.title)}</span>
                     <span style="font-size: 10px; color: var(--text-muted); flex-shrink: 0;">⏰ ${timeStr}</span>
@@ -1252,7 +956,7 @@ import {
                   <div style="display: flex; align-items: center; gap: 4px; margin-left: 8px; flex-shrink: 0;">
                     <button type="button" class="btn-action set-primary-btn" style="padding: 2px 6px; font-size: 10.5px; background: rgba(234,179,8,0.15); border: 1px solid rgba(234,179,8,0.3); color: #eab308; border-radius: 4px;" title="이 일정을 대표 일정으로 지정" onclick="setClusterPrimary('${subKeyJs}', '${safeKeyJs}')">⭐ 대표 지정</button>
                     ${sub.url ? `<a href="${escapeHtml(sub.url)}" target="_blank" class="btn-action" style="padding: 2px 6px; font-size: 10.5px; text-decoration: none;">🔗 링크</a>` : ''}
-                    ${(sub._isModified || (pendingOverrides.modified && pendingOverrides.modified[subKey])) && !sub._isCustom && Array.isArray(rawBaseSchedules) && rawBaseSchedules.some(b => (b.id && (b.id === subKey || b.id === sub.id)) || (b._originKey && (b._originKey === subKey || b._originKey === sub._originKey)) || getScheduleKey(b) === subKey) ? `<button type="button" class="btn-action btn-restore-mod" style="padding: 2px 6px; font-size: 10.5px;" onclick="restoreModifiedItem('${subKeyJs}')" title="수정 취소 및 공식 원본으로 복구">↩️ 원본 복구</button>` : ''}
+                    ${(sub._isModified || Boolean(draftSrcOv[subKey])) && !sub._isCustom && Array.isArray(rawBaseSchedules) && rawBaseSchedules.some(b => (b.id && (b.id === subKey || b.id === sub.id)) || (b._originKey && (b._originKey === subKey || b._originKey === sub._originKey)) || getScheduleKey(b) === subKey) ? `<button type="button" class="btn-action btn-restore-mod" style="padding: 2px 6px; font-size: 10.5px;" onclick="restoreModifiedItem('${subKeyJs}')" title="수정 취소 및 공식 원본으로 복구">↩️ 원본 복구</button>` : ''}
                     <button class="btn-action" style="padding: 2px 6px; font-size: 10.5px;" onclick="openEditModalByKey('${subKeyJs}')">✏️ 수정</button>
                     <button class="btn-action btn-del" style="padding: 2px 6px; font-size: 10.5px;" title="연결 해제" onclick="unlinkSchedulePair('${safeKeyJs}', '${subKeyJs}')">🔗 해제</button>
                   </div>
@@ -1275,7 +979,7 @@ import {
           }
 
           // ③ [UI 개선 3] 카드 본체 클릭 시 세부 모달 열기 (onclick="openDetailModalByKey")
-          html += `
+          groupHtml += `
             <div class="schedule-card ${statusClass}" data-key="${safeKey}" onclick="openDetailModalByKey('${safeKeyJs}')" style="cursor: pointer;">
               <div class="card-top">
                 <div class="thumb-box">
@@ -1284,6 +988,7 @@ import {
                 <div class="card-meta">
                   <div class="meta-badges">
                     <span class="type-badge ${typeBadgeClass}">${escapeHtml(type)}</span>
+                    ${multiDayBadge}
                     <span class="key-badge" onclick="copyScheduleId('${safeKeyJs}', event)" title="클릭하여 키 복사" style="font-family: monospace; font-size: 10px; padding: 1px 6px; border-radius: 4px; background: rgba(255,255,255,0.08); color: #38bdf8; border: 1px solid rgba(56,189,248,0.3); cursor: pointer; vertical-align: middle; display: inline-flex; align-items: center; gap: 3px;">🔑 ${escapeHtml(key)}</span>
                     ${primaryItem.channel ? `<span style="font-size:10px; color:var(--text-muted); font-weight:600;">${escapeHtml(primaryItem.channel)}</span>` : ''}
                     ${stateBadge}
@@ -1310,8 +1015,39 @@ import {
             </div>
           `;
         });
+        return groupHtml;
+      };
 
-        html += `</div>`;
+      let html = '';
+      if (ongoingItems.length > 0) {
+        const ongoingInner = renderGroupItems(ongoingItems);
+        if (ongoingInner) {
+          html += `
+            <div class="date-group date-group-ongoing">
+              <div class="date-header ongoing-group-header">
+                📌 이전 달부터 진행 중 (${ongoingItems.length}건)
+              </div>
+              ${ongoingInner}
+            </div>
+          `;
+        }
+      }
+
+      Object.keys(groups).sort().forEach(ymd => {
+        const groupItems = groups[ymd];
+        const dateObj = new Date(ymd + 'T00:00:00');
+        const isToday = ymd === todayYMD;
+        const groupInner = renderGroupItems(groupItems);
+        if (!groupInner) return;
+
+        html += `
+          <div class="date-group">
+            <div class="date-header ${isToday ? 'today' : ''}">
+              ${formatDisplayDate(dateObj)} ${isToday ? '• 오늘' : ''}
+            </div>
+            ${groupInner}
+          </div>
+        `;
       });
 
       return html;
@@ -1330,7 +1066,7 @@ import {
         return '';
       }
 
-      const contentHtml = renderScheduleGroupsHTML(itemsInMonth);
+      const contentHtml = renderScheduleGroupsHTML(itemsInMonth, { monthStart });
       if (!contentHtml || !contentHtml.trim()) return '';
 
       return `
@@ -1734,7 +1470,7 @@ import {
 
       document.getElementById('formTitle').value = item.title || '';
       if (item.startTime) {
-        const d = new Date(item.startTime);
+        const d = getKstDate(item.startTime);
         document.getElementById('formDate').value = formatDateYMD(d);
         if (!item.isAllday) {
           const h = String(d.getHours()).padStart(2, '0');
@@ -1742,6 +1478,18 @@ import {
           document.getElementById('formTime').value = `${h}:${m}`;
         } else {
           document.getElementById('formTime').value = '';
+        }
+      }
+      const endDateEl = document.getElementById('formEndDate');
+      const endTimeEl = document.getElementById('formEndTime');
+      if (endDateEl && endTimeEl) {
+        if (item.endTime && item.endTime !== item.startTime && !Number.isNaN(Date.parse(item.endTime))) {
+          const ed = getKstDate(item.endTime);
+          endDateEl.value = formatDateYMD(ed);
+          endTimeEl.value = `${String(ed.getHours()).padStart(2, '0')}:${String(ed.getMinutes()).padStart(2, '0')}`;
+        } else {
+          endDateEl.value = '';
+          endTimeEl.value = '';
         }
       }
 
@@ -1847,7 +1595,7 @@ import {
 
       // 공식 원본 복원 버튼 표시 여부 제어
       const btnModalRestoreOriginal = document.getElementById('btnModalRestoreOriginal');
-      const isItemModified = Boolean(item._isModified || (pendingOverrides.modified && pendingOverrides.modified[stableKey]));
+      const isItemModified = Boolean(item._isModified || (draftOverrides.sourceOverrides && draftOverrides.sourceOverrides[stableKey]));
       if (btnModalRestoreOriginal) {
         if (rawItem && !item._isCustom && isItemModified) {
           btnModalRestoreOriginal.style.display = 'block';
@@ -1902,6 +1650,10 @@ import {
       document.getElementById('formUrl').placeholder = 'https://...';
       document.getElementById('formMessage').placeholder = '메모 또는 비고 (선택)';
       document.getElementById('formDate').value = formatDateYMD(new Date());
+      const endDateEl = document.getElementById('formEndDate');
+      const endTimeEl = document.getElementById('formEndTime');
+      if (endDateEl) endDateEl.value = '';
+      if (endTimeEl) endTimeEl.value = '';
       clearUrlMetaPreview();
       updateUrlMetaBtnState();
 
@@ -1945,16 +1697,12 @@ import {
       document.getElementById('editModalOverlay').classList.remove('active');
     }
 
-    // 아이템 숨김/삭제 토글
+    // 아이템 및 연관 클러스터 일괄 숨김/삭제 토글
     function toggleDeleteItem(key) {
+      ensureMasterBaselineForMutation();
       const item = allSchedules.find(s => (s.id && s.id === key) || (s._originKey && s._originKey === key) || getScheduleKey(s) === key);
       const stableKey = item ? (item.id || item._originKey || key) : key;
-      const keysToToggle = new Set([stableKey, key]);
-      if (item && item.id) keysToToggle.add(item.id);
-      if (item && item._originKey) keysToToggle.add(item._originKey);
-      if (item && item.title) keysToToggle.add(item.title);
 
-      // 조작 중인 카드가 위치한 월을 currentViewDate 및 loadedMonths에 보존하여 화면 점프 방지
       if (item && item.startTime) {
         const itemD = new Date(item.startTime);
         if (!isNaN(itemD.getTime())) {
@@ -1969,69 +1717,39 @@ import {
         }
       }
 
-      if (item && item._isDeleted) {
-        keysToToggle.forEach(k => {
-          appliedOverrides.deleted.delete(k);
-          pendingOverrides.deleted.delete(k);
-        });
-        item._isDeleted = false;
-        item.isDeleted = false;
-      } else {
-        const isCurrentlyPendingDel = Array.from(keysToToggle).some(k => pendingOverrides.deleted.has(k));
-        if (isCurrentlyPendingDel) {
-          keysToToggle.forEach(k => pendingOverrides.deleted.delete(k));
-          if (item) {
-            item._isDeleted = false;
-            item.isDeleted = false;
-          }
-        } else {
-          keysToToggle.forEach(k => {
-            pendingOverrides.deleted.add(k);
-            delete pendingOverrides.modified[k];
-            delete appliedOverrides.modified[k];
-          });
-          if (item) {
-            item._isDeleted = true;
-            item.isDeleted = true;
-          }
-        }
-      }
+      const cluster = item
+        ? buildScheduleClusterTransitive(item, allSchedules, (s) => [s.id, s._originKey, getScheduleKey(s)].filter(Boolean))
+        : [];
+      draftOverrides = toggleClusterDeleteInDraft(rawBaseSchedules, draftOverrides, stableKey, cluster);
+      syncDerivedSchedules();
       updateStagingBar();
       renderSchedules();
     }
 
     function restoreItem(key) {
+      ensureMasterBaselineForMutation();
       const item = allSchedules.find(s => (s.id && s.id === key) || (s._originKey && s._originKey === key) || getScheduleKey(s) === key);
       const stableKey = item ? (item.id || item._originKey || key) : key;
-      const keysToRestore = new Set([stableKey, key]);
-      if (item && item.id) keysToRestore.add(item.id);
-      if (item && item._originKey) keysToRestore.add(item._originKey);
-      if (item && item.title) keysToRestore.add(item.title);
-
-      if (item) {
-        item._isDeleted = false;
-        item.isDeleted = false;
+      const cluster = item
+        ? buildScheduleClusterTransitive(item, allSchedules, (s) => [s.id, s._originKey, getScheduleKey(s)].filter(Boolean))
+        : [];
+      const wasDeleted = cluster.length > 0
+        ? cluster.some(c => Boolean(c._isDeleted || c.isDeleted))
+        : Boolean(item && (item._isDeleted || item.isDeleted));
+      if (wasDeleted) {
+        draftOverrides = toggleClusterDeleteInDraft(rawBaseSchedules, draftOverrides, stableKey, cluster);
       }
-      keysToRestore.forEach(k => {
-        appliedOverrides.deleted.delete(k);
-        pendingOverrides.deleted.delete(k);
-        delete pendingOverrides.modified[k];
-      });
-
+      syncDerivedSchedules();
       updateStagingBar();
       renderSchedules();
     }
 
     // 수정한 일정을 공식 원본(rawBaseSchedules) 데이터로 복구
     function restoreModifiedItem(key) {
+      ensureMasterBaselineForMutation();
       const item = allSchedules.find(s => (s.id && s.id === key) || (s._originKey && s._originKey === key) || getScheduleKey(s) === key);
       const stableKey = item ? (item.id || item._originKey || key) : key;
-      const keysToRestore = new Set([stableKey, key]);
-      if (item && item.id) keysToRestore.add(item.id);
-      if (item && item._originKey) keysToRestore.add(item._originKey);
-      if (item && item.title) keysToRestore.add(item.title);
 
-      // rawBaseSchedules에서 원본 찾기
       const rawList = (Array.isArray(rawBaseSchedules) && rawBaseSchedules.length > 0) ? rawBaseSchedules : (window.rawBaseSchedules || []);
       const rawItem = rawList.find(b =>
         (b.id && (b.id === key || b.id === stableKey || (item && b.id === item.id))) ||
@@ -2044,35 +1762,8 @@ import {
         return;
       }
 
-      keysToRestore.forEach(k => {
-        if (pendingOverrides.modified) delete pendingOverrides.modified[k];
-        if (appliedOverrides.modified) delete appliedOverrides.modified[k];
-      });
-
-      if (!pendingOverrides.restoredModified) {
-        pendingOverrides.restoredModified = new Set();
-      }
-      keysToRestore.forEach(k => pendingOverrides.restoredModified.add(k));
-
-      if (item) {
-        item.title = rawItem.title;
-        item.startTime = rawItem.startTime;
-        item.endTime = rawItem.endTime || rawItem.startTime;
-        item.isAllday = Boolean(rawItem.isAllday);
-        item.typeText = rawItem.typeText || resolveScheduleType(rawItem) || '기타';
-        item.channel = rawItem.channel || '';
-        item.url = rawItem.url || rawItem.link || '';
-        item.location = rawItem.location || '';
-        item.message = rawItem.message || '';
-        item.thumbnail = rawItem.thumbnail;
-        item.isOfficialYoutube = rawItem.isOfficialYoutube;
-        item.linkedScheduleIds = Array.isArray(rawItem.linkedScheduleIds) ? [...rawItem.linkedScheduleIds] : [];
-        item.starAttendees = rawItem.starAttendees;
-        item.isPrimary = false;
-        item._isModified = false;
-        item._isCustom = false;
-      }
-
+      draftOverrides = restoreScheduleToMasterInDraft(draftOverrides, stableKey);
+      syncDerivedSchedules();
       updateStagingBar();
       renderSchedules();
       showToast('공식 원본 내용으로 복구되었습니다.');
@@ -2082,51 +1773,16 @@ import {
     // 연관 일정 연결 해제 (상호 양방향 분리)
     function unlinkSchedulePair(keyA, keyB) {
       if (!confirm('이 일정과의 연관 연결을 해제하시겠습니까? (서로 독립된 일정으로 분리됩니다)')) return;
+      ensureMasterBaselineForMutation();
 
       const itemA = allSchedules.find(s => (s.id && s.id === keyA) || s._originKey === keyA || getScheduleKey(s) === keyA);
       const itemB = allSchedules.find(s => (s.id && s.id === keyB) || s._originKey === keyB || getScheduleKey(s) === keyB);
-
       if (!itemA || !itemB) return;
 
       const idA = itemA.id || itemA._originKey || getScheduleKey(itemA);
       const idB = itemB.id || itemB._originKey || getScheduleKey(itemB);
-
-      const applyUnlink = (target, unlinkId) => {
-        if (!target) return;
-        let links = Array.isArray(target.linkedScheduleIds) ? [...target.linkedScheduleIds] : [];
-        target.linkedScheduleIds = links.filter(id => id !== unlinkId && id !== keyA && id !== keyB);
-        target._isModified = true;
-
-        const targetKey = target.id || target._originKey || getScheduleKey(target);
-        const modObj = {
-          title: target.title,
-          startTime: target.startTime,
-          endTime: target.endTime,
-          isAllday: target.isAllday,
-          typeText: target.typeText,
-          channel: target.channel,
-          url: target.url,
-          location: target.location,
-          message: target.message,
-          thumbnail: target.thumbnail,
-          isOfficialYoutube: target.isOfficialYoutube,
-          starAttendees: target.starAttendees,
-          linkedScheduleIds: target.linkedScheduleIds,
-          isPrimary: Boolean(target.isPrimary)
-        };
-
-        if (target._isCustom) {
-          const cIdx = pendingOverrides.created.findIndex(c => (c.id && c.id === targetKey) || c._originKey === targetKey || getScheduleKey(c) === targetKey);
-          if (cIdx >= 0) pendingOverrides.created[cIdx] = { ...target, ...modObj };
-          else pendingOverrides.created.push({ ...target, ...modObj });
-        } else {
-          pendingOverrides.modified[targetKey] = modObj;
-        }
-      };
-
-      applyUnlink(itemA, idB);
-      applyUnlink(itemB, idA);
-
+      draftOverrides = unlinkPairInDraft(rawBaseSchedules, draftOverrides, idA, idB, allSchedules);
+      syncDerivedSchedules();
       updateStagingBar();
       renderSchedules();
       showToast('연관 일정 연결이 해제되었습니다.');
@@ -2134,73 +1790,15 @@ import {
     window.unlinkSchedulePair = unlinkSchedulePair;
 
     // 연관 일정 클러스터 대표 일정 지정
-    function setClusterPrimary(targetSubKey, formerPrimaryKey) {
+    function setClusterPrimary(targetSubKey, _formerPrimaryKey) {
+      ensureMasterBaselineForMutation();
       const targetItem = allSchedules.find(s => (s.id && s.id === targetSubKey) || s._originKey === targetSubKey || getScheduleKey(s) === targetSubKey);
-      const formerItem = allSchedules.find(s => (s.id && s.id === formerPrimaryKey) || s._originKey === formerPrimaryKey || getScheduleKey(s) === formerPrimaryKey);
-
       if (!targetItem) return;
 
-      // 1. targetItem을 isPrimary = true로 설정
-      targetItem.isPrimary = true;
-      targetItem._isModified = true;
-
       const targetKey = targetItem.id || targetItem._originKey || getScheduleKey(targetItem);
-      const targetModObj = {
-        title: targetItem.title,
-        startTime: targetItem.startTime,
-        endTime: targetItem.endTime,
-        isAllday: targetItem.isAllday,
-        typeText: targetItem.typeText,
-        channel: targetItem.channel,
-        url: targetItem.url,
-        location: targetItem.location,
-        message: targetItem.message,
-        thumbnail: targetItem.thumbnail,
-        isOfficialYoutube: targetItem.isOfficialYoutube,
-        starAttendees: targetItem.starAttendees,
-        linkedScheduleIds: Array.isArray(targetItem.linkedScheduleIds) ? [...targetItem.linkedScheduleIds] : [],
-        isPrimary: true
-      };
-
-      if (targetItem._isCustom) {
-        const cIdx = pendingOverrides.created.findIndex(c => (c.id && c.id === targetKey) || c._originKey === targetKey || getScheduleKey(c) === targetKey);
-        if (cIdx >= 0) pendingOverrides.created[cIdx] = { ...targetItem, ...targetModObj };
-        else pendingOverrides.created.push({ ...targetItem, ...targetModObj });
-      } else {
-        pendingOverrides.modified[targetKey] = { ...pendingOverrides.modified[targetKey], ...targetModObj };
-      }
-
-      // 2. formerItem (및 클러스터 내 다른 항목)의 isPrimary 해제
-      if (formerItem && formerItem !== targetItem) {
-        delete formerItem.isPrimary;
-        formerItem._isModified = true;
-        const formerKey = formerItem.id || formerItem._originKey || getScheduleKey(formerItem);
-        const formerModObj = {
-          title: formerItem.title,
-          startTime: formerItem.startTime,
-          endTime: formerItem.endTime,
-          isAllday: formerItem.isAllday,
-          typeText: formerItem.typeText,
-          channel: formerItem.channel,
-          url: formerItem.url,
-          location: formerItem.location,
-          message: formerItem.message,
-          thumbnail: formerItem.thumbnail,
-          isOfficialYoutube: formerItem.isOfficialYoutube,
-          starAttendees: formerItem.starAttendees,
-          linkedScheduleIds: Array.isArray(formerItem.linkedScheduleIds) ? [...formerItem.linkedScheduleIds] : [],
-          isPrimary: false
-        };
-
-        if (formerItem._isCustom) {
-          const cIdx = pendingOverrides.created.findIndex(c => (c.id && c.id === formerKey) || c._originKey === formerKey || getScheduleKey(c) === formerKey);
-          if (cIdx >= 0) pendingOverrides.created[cIdx] = { ...formerItem, ...formerModObj };
-          else pendingOverrides.created.push({ ...formerItem, ...formerModObj });
-        } else {
-          pendingOverrides.modified[formerKey] = { ...pendingOverrides.modified[formerKey], ...formerModObj };
-        }
-      }
-
+      const cluster = buildScheduleClusterTransitive(targetItem, allSchedules, (s) => [s.id, s._originKey, getScheduleKey(s)].filter(Boolean));
+      draftOverrides = setClusterPrimaryInDraft(rawBaseSchedules, draftOverrides, targetKey, cluster);
+      syncDerivedSchedules();
       updateStagingBar();
       renderSchedules();
       showToast(`'${targetItem.title}' 일정이 대표 일정으로 지정되었습니다.`);
@@ -2215,7 +1813,7 @@ import {
     let tempExcludeChannels = [];
 
     function openFilterModal() {
-      const activeRules = pendingFilterRules || currentFilterRules;
+      const activeRules = getActiveFilterRules();
       tempFilterEnabled = activeRules.enabled !== false;
       tempExcludeShorts = activeRules.excludeShorts !== false;
       tempExcludeTypes = Array.isArray(activeRules.excludeTypes) ? [...activeRules.excludeTypes] : [];
@@ -2323,9 +1921,10 @@ import {
     const btnTogglePipelineMode = document.getElementById('btnTogglePipelineMode');
     if (btnTogglePipelineMode) {
       btnTogglePipelineMode.addEventListener('click', () => {
-        const prevMode = currentPipelineConfig.mode || 'auto';
+        const pipeCfg = getActivePipelineConfig();
+        const prevMode = pipeCfg.mode || 'auto';
         const newMode = prevMode === 'auto' ? 'review' : 'auto';
-        currentPipelineConfig.mode = newMode;
+        pipeCfg.mode = newMode;
         updatePipelineModeUI();
         updateStagingBar();
         renderSchedules();
@@ -2390,7 +1989,7 @@ import {
       document.querySelectorAll('#excludeTypesContainer input[type=checkbox]').forEach(cb => {
         if (cb.checked) excludeTypes.push(cb.value);
       });
-      pendingFilterRules = {
+      draftOverrides.filterRules = {
         enabled,
         excludeShorts,
         excludeTypes,
@@ -3204,6 +2803,27 @@ import {
       const startTime = timeFormatted ? `${dateStr}T${timeFormatted}:00+09:00` : `${dateStr}T00:00:00+09:00`;
       const isAllday = !timeFormatted;
 
+      const endDateStr = document.getElementById('formEndDate')?.value?.trim() || '';
+      const endTimeRaw = document.getElementById('formEndTime')?.value?.trim() || '';
+      let endTimeFormatted = '';
+      if (endTimeRaw) {
+        const ep = endTimeRaw.split(':');
+        if (ep.length >= 2) {
+          endTimeFormatted = `${ep[0].padStart(2, '0')}:${ep[1].padStart(2, '0')}`;
+        }
+      }
+      let endTime = undefined;
+      if (endDateStr) {
+        endTime = `${endDateStr}T${endTimeFormatted || '23:59'}:00+09:00`;
+      } else if (endTimeRaw) {
+        endTime = `${dateStr}T${endTimeFormatted}:00+09:00`;
+      }
+
+      if (endTime && Date.parse(endTime) < Date.parse(startTime)) {
+        showToast('⚠️ 종료 일시는 시작 일시보다 빠를 수 없습니다.', 3200);
+        return;
+      }
+
       // 유튜브 썸네일 자동 감지
       let thumbnail = undefined;
       let isOfficialYoutube = undefined;
@@ -3230,6 +2850,8 @@ import {
         }));
       }
 
+      ensureMasterBaselineForMutation();
+
       if (isNew) {
         const datePart = startTime ? startTime.slice(2, 10).replace(/-/g, '') : '000000';
         const rand = Math.random().toString(36).slice(2, 8);
@@ -3239,7 +2861,7 @@ import {
           id,
           title,
           startTime,
-          endTime: startTime,
+          ...(endTime ? { endTime } : {}),
           isAllday,
           typeText,
           channel,
@@ -3251,37 +2873,19 @@ import {
           starAttendees,
           _isCustom: true
         };
-        newItem._originKey = id;
-        allSchedules.unshift(newItem);
-        pendingOverrides.created.push(newItem);
+        draftOverrides = applyEditToDraft(rawBaseSchedules, draftOverrides, newItem);
+        syncDerivedSchedules();
       } else {
         const item = allSchedules.find(s => (s.id && s.id === key) || (s._originKey && s._originKey === key) || getScheduleKey(s) === key);
         if (item) {
           const stableKey = item.id || item._originKey || key;
-          item._originKey = stableKey;
-
-          item.title = title;
-          item.startTime = startTime;
-          if (!item.endTime || (!Number.isNaN(Date.parse(item.endTime)) && !Number.isNaN(Date.parse(startTime)) && Date.parse(item.endTime) < Date.parse(startTime))) {
-            item.endTime = startTime;
-          }
-          item.isAllday = isAllday;
-          item.typeText = typeText;
-          item.channel = channel;
-          item.url = url;
-          item.location = location;
-          item.message = message;
-          if (thumbnail) item.thumbnail = thumbnail;
-          if (isOfficialYoutube !== undefined) item.isOfficialYoutube = isOfficialYoutube;
-          item.starAttendees = starAttendees;
-          item._isModified = true;
-
-          // 연관 일정 연결 처리 (상호 양방향 동기화)
+          const currentId = item.id || stableKey;
           const candCbs = document.querySelectorAll('.linked-cand-cb');
-          if (candCbs.length > 0) {
-            const currentId = item.id || stableKey;
-            const checkedLinkIds = [];
+          const linkedUpdates = [];
+          let nextLinkedIds = Array.isArray(item.linkedScheduleIds) ? [...item.linkedScheduleIds] : [];
 
+          if (candCbs.length > 0) {
+            const checkedLinkIds = [];
             candCbs.forEach(cb => {
               const targetId = cb.value;
               const isChecked = cb.checked;
@@ -3291,150 +2895,40 @@ import {
               if (targetItem) {
                 const origLinked = Array.isArray(targetItem.linkedScheduleIds) ? [...targetItem.linkedScheduleIds] : [];
                 const wasLinked = origLinked.includes(currentId) || origLinked.includes(stableKey);
-                const linkStateChanged = wasLinked !== isChecked;
-
-                // 연결 상태가 실제로 변하지 않은 무관한 후보는 수정 대기열에 절대 등록하지 않음!
-                if (!linkStateChanged) {
-                  return;
-                }
-
-                let tLinked = [...origLinked];
-                if (isChecked) {
-                  if (!tLinked.includes(currentId)) tLinked.push(currentId);
-                } else {
-                  tLinked = tLinked.filter(id => id !== currentId && id !== stableKey);
-                }
-                targetItem.linkedScheduleIds = tLinked;
-                targetItem._isModified = true;
-
-                const targetKey = targetItem.id || targetItem._originKey || getScheduleKey(targetItem);
-                const targetModObj = {
-                  title: targetItem.title,
-                  startTime: targetItem.startTime,
-                  endTime: targetItem.endTime,
-                  isAllday: targetItem.isAllday,
-                  typeText: targetItem.typeText,
-                  channel: targetItem.channel,
-                  url: targetItem.url,
-                  location: targetItem.location,
-                  message: targetItem.message,
-                  thumbnail: targetItem.thumbnail,
-                  isOfficialYoutube: targetItem.isOfficialYoutube,
-                  starAttendees: targetItem.starAttendees,
-                  linkedScheduleIds: tLinked,
-                  isPrimary: Boolean(targetItem.isPrimary)
-                };
-                if (targetItem._isCustom) {
-                  const cIdx = pendingOverrides.created.findIndex(c => (c.id && c.id === targetKey) || c._originKey === targetKey || getScheduleKey(c) === targetKey);
-                  if (cIdx >= 0) pendingOverrides.created[cIdx] = { ...targetItem, ...targetModObj };
-                  else pendingOverrides.created.push({ ...targetItem, ...targetModObj });
-                } else {
-                  pendingOverrides.modified[targetKey] = targetModObj;
+                if (wasLinked !== isChecked) {
+                  let tLinked = [...origLinked];
+                  if (isChecked) {
+                    if (!tLinked.includes(currentId)) tLinked.push(currentId);
+                  } else {
+                    tLinked = tLinked.filter(id => id !== currentId && id !== stableKey);
+                  }
+                  linkedUpdates.push({ id: targetItem.id || targetItem._originKey, linkedScheduleIds: tLinked });
                 }
               }
             });
-
-            item.linkedScheduleIds = checkedLinkIds;
+            nextLinkedIds = checkedLinkIds;
           }
 
-          // 수동 등록(custom) 아이템인 경우: created 목록에서 직접 갱신 (modified로 이탈 방지!)
-          if (item._isCustom) {
-            const customObj = {
-              id: item.id || stableKey,
-              title,
-              startTime,
-              endTime: startTime,
-              isAllday,
-              typeText,
-              channel,
-              url,
-              location,
-              message,
-              thumbnail,
-              isOfficialYoutube,
-              starAttendees,
-              _isCustom: true,
-              _originKey: stableKey,
-              linkedScheduleIds: item.linkedScheduleIds || [],
-              isPrimary: Boolean(item.isPrimary)
-            };
-            const cIdx = pendingOverrides.created.findIndex(c => (c.id && c.id === stableKey) || c._originKey === stableKey || getScheduleKey(c) === stableKey);
-            if (cIdx >= 0) {
-              pendingOverrides.created[cIdx] = customObj;
-            } else {
-              pendingOverrides.created.push(customObj);
-            }
-          } else {
-            // 공식 원본과 완전히 동일한지 체크 (모달에서 원본 복원 후 저장한 경우)
-            const rawListForSubmit = (Array.isArray(rawBaseSchedules) && rawBaseSchedules.length > 0) ? rawBaseSchedules : (window.rawBaseSchedules || []);
-            const rawItem = Array.isArray(rawListForSubmit) ? rawListForSubmit.find(b =>
-              (b.id && (b.id === key || b.id === stableKey || b.id === item.id)) ||
-              (b._originKey && (b._originKey === key || b._originKey === stableKey)) ||
-              getScheduleKey(b) === key || getScheduleKey(b) === stableKey
-            ) : null;
-
-            let isIdenticalToRaw = false;
-            if (rawItem) {
-              const rawDateStr = rawItem.startTime ? formatDateYMD(new Date(rawItem.startTime)) : '';
-              let rawTimeRaw = '';
-              if (!rawItem.isAllday && rawItem.startTime) {
-                const rd = new Date(rawItem.startTime);
-                const kstH = (rd.getUTCHours() + 9) % 24;
-                const kstM = rd.getUTCMinutes();
-                rawTimeRaw = `${String(kstH).padStart(2, '0')}:${String(kstM).padStart(2, '0')}`;
-              }
-              const rawType = rawItem.typeText || resolveScheduleType(rawItem) || '기타';
-              const isLinksSame = JSON.stringify(item.linkedScheduleIds || []) === JSON.stringify(rawItem.linkedScheduleIds || []);
-
-              // 참석 멤버 동등성 검증 (순서 독립적 비교 및 빈 배열 정밀 검사)
-              const curAttendees = Array.isArray(starAttendees) ? starAttendees.map(a => a?.name || '').filter(Boolean).sort() : [];
-              const rawAttendees = Array.isArray(rawItem.starAttendees) ? rawItem.starAttendees.map(a => a?.name || '').filter(Boolean).sort() : [];
-              const isAttendeesSame = JSON.stringify(curAttendees) === JSON.stringify(rawAttendees);
-              const isPrimarySame = Boolean(item.isPrimary) === Boolean(rawItem.isPrimary);
-              const isTypeIdSame = (item.typeId ?? '') === (rawItem.typeId ?? '');
-
-              if (title === (rawItem.title || '') &&
-                  dateStr === rawDateStr &&
-                  timeRaw === rawTimeRaw &&
-                  typeText === rawType &&
-                  isTypeIdSame &&
-                  channel === (rawItem.channel || '') &&
-                  url === (rawItem.url || rawItem.link || '') &&
-                  location === (rawItem.location || '') &&
-                  message === (rawItem.message || '') &&
-                  isLinksSame &&
-                  isAttendeesSame &&
-                  isPrimarySame) {
-                isIdenticalToRaw = true;
-              }
-            }
-
-            if (isIdenticalToRaw) {
-              restoreModifiedItem(stableKey);
-              closeModal();
-              return;
-            }
-
-            const modObj = {
-              title,
-              startTime,
-              endTime: startTime,
-              isAllday,
-              typeText,
-              channel,
-              url,
-              location,
-              message,
-              thumbnail,
-              isOfficialYoutube,
-              starAttendees,
-              linkedScheduleIds: item.linkedScheduleIds || [],
-              isPrimary: Boolean(item.isPrimary)
-            };
-
-            // 원본 불변 Canonical ID 키로 저장 (가상키 일체 배제)
-            pendingOverrides.modified[stableKey] = modObj;
-          }
+          const editedEntity = {
+            ...item,
+            id: currentId,
+            title,
+            startTime,
+            endTime: endTime || startTime,
+            isAllday,
+            typeText,
+            channel,
+            url,
+            location,
+            message,
+            ...(thumbnail ? { thumbnail } : {}),
+            ...(isOfficialYoutube !== undefined ? { isOfficialYoutube } : {}),
+            starAttendees,
+            isPrimary: Boolean(item.isPrimary),
+            linkedScheduleIds: nextLinkedIds
+          };
+          draftOverrides = applyEditToDraft(rawBaseSchedules, draftOverrides, editedEntity, { linkedUpdates });
+          syncDerivedSchedules();
         }
       }
 
@@ -3453,54 +2947,15 @@ import {
       }
     });
 
-    // 변경사항 스테이징 바 업데이트
+    // 변경사항 스테이징 바 업데이트 (v2.0 단일 상태 모델 기반)
     function updateStagingBar() {
-      const filterRulesChanged = Boolean(pendingFilterRules);
-      const restoredCount = (pendingOverrides.restoredModified ? pendingOverrides.restoredModified.size : 0);
-
-      const uniqueDeleted = new Set();
-      const handledDelKeys = new Set();
-      (pendingOverrides.deleted || new Set()).forEach(dKey => {
-        if (handledDelKeys.has(dKey)) return;
-        const item = allSchedules.find(s => (s.id && s.id === dKey) || (s._originKey && s._originKey === dKey) || getScheduleKey(s) === dKey);
-        const itemDedupKey = item ? (item.id || item._originKey || getScheduleKey(item)) : dKey;
-        uniqueDeleted.add(itemDedupKey);
-        if (item) {
-          if (item.id) handledDelKeys.add(item.id);
-          if (item._originKey) handledDelKeys.add(item._originKey);
-          handledDelKeys.add(getScheduleKey(item));
-          if (item.title) handledDelKeys.add(item.title);
-        }
-        handledDelKeys.add(dKey);
-      });
-      const delCount = uniqueDeleted.size;
-
-      const uniqueModified = new Set();
-      const handledModKeys = new Set();
-      Object.keys(pendingOverrides.modified || {}).forEach(mKey => {
-        if (handledModKeys.has(mKey)) return;
-        const item = allSchedules.find(s => (s.id && s.id === mKey) || (s._originKey && s._originKey === mKey) || getScheduleKey(s) === mKey);
-        const itemDedupKey = item ? (item.id || item._originKey || getScheduleKey(item)) : mKey;
-        uniqueModified.add(itemDedupKey);
-        if (item) {
-          if (item.id) handledModKeys.add(item.id);
-          if (item._originKey) handledModKeys.add(item._originKey);
-          handledModKeys.add(getScheduleKey(item));
-          if (item.title) handledModKeys.add(item.title);
-        }
-        handledModKeys.add(mKey);
-      });
-      const modCount = uniqueModified.size;
-
-      const isModeChanged = Boolean(basePipelineConfigSnapshot && basePipelineConfigSnapshot.mode !== currentPipelineConfig.mode);
-      const newlyApprovedIds = (currentPipelineConfig.approvedScheduleIds || []).filter(id => !(basePipelineConfigSnapshot && (basePipelineConfigSnapshot.approvedScheduleIds || []).includes(id)));
-      const pipelineConfigChanged = isModeChanged || newlyApprovedIds.length > 0;
-
-      const count = modCount + delCount + pendingOverrides.created.length + restoredCount + (filterRulesChanged ? 1 : 0) + (pipelineConfigChanged ? 1 : 0);
+      const summary = computeStagingSummary(baseOverrides, draftOverrides);
+      const pipelineConfigChanged = summary.modeChanged || summary.newlyApprovedIds.length > 0;
+      const count = summary.totalCount;
       const bar = document.getElementById('stagingBar');
       const badge = document.getElementById('stagingCountBadge');
 
-      if (badge) badge.textContent = `${count}건${filterRulesChanged ? ' (필터포함)' : ''}${pipelineConfigChanged ? ' (운영모드포함)' : ''}`;
+      if (badge) badge.textContent = `${count}건${summary.filterChanged ? ' (필터포함)' : ''}${pipelineConfigChanged ? ' (운영모드포함)' : ''}`;
       if (count > 0) {
         bar.style.display = 'flex';
         void bar.offsetHeight;
@@ -3609,28 +3064,26 @@ import {
     // 변경 대기 내역 세부 항목 리스트 추출
     function buildDetailedChangesList() {
       const items = [];
-      const rawList = (Array.isArray(rawBaseSchedules) && rawBaseSchedules.length > 0) ? rawBaseSchedules : (window.rawBaseSchedules || []);
+      const summary = computeStagingSummary(baseOverrides, draftOverrides);
+      const rawList = (Array.isArray(rawBaseSchedules) && rawBaseSchedules.length > 0)
+        ? rawBaseSchedules
+        : (window.rawBaseSchedules || []);
+
+      const formatMmDd = (isoStr) => {
+        if (!isoStr) return '';
+        const d = new Date(isoStr);
+        if (isNaN(d.getTime())) return '';
+        return `${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
+      };
 
       // 1. 수정 항목 (modified)
-      const handledModifiedKeys = new Set();
-      Object.entries(pendingOverrides.modified || {}).forEach(([mKey, mod]) => {
+      summary.modifiedIds.forEach(mKey => {
+        const mod = draftOverrides.sourceOverrides[mKey];
         if (!mod) return;
         const rawItem = rawList.find(b => (b.id && b.id === mKey) || (b._originKey && b._originKey === mKey) || getScheduleKey(b) === mKey);
         const itemObj = allSchedules.find(s => (s.id && s.id === mKey) || (s._originKey && s._originKey === mKey) || getScheduleKey(s) === mKey) || mod;
 
-        const itemDedupKey = itemObj ? (itemObj.id || itemObj._originKey || getScheduleKey(itemObj)) : mKey;
-        if (handledModifiedKeys.has(itemDedupKey)) return;
-        handledModifiedKeys.add(itemDedupKey);
-
-        let dateStr = '';
-        if (mod.startTime) {
-          const d = new Date(mod.startTime);
-          if (!isNaN(d.getTime())) dateStr = `${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
-        } else if (rawItem && rawItem.startTime) {
-          const d = new Date(rawItem.startTime);
-          if (!isNaN(d.getTime())) dateStr = `${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
-        }
-
+        const dateStr = formatMmDd(mod.startTime || (rawItem && rawItem.startTime) || (itemObj && itemObj.startTime));
         const titleStr = mod.title || (rawItem ? rawItem.title : (itemObj ? itemObj.title : mKey));
         const diffs = [];
         if (rawItem) {
@@ -3641,6 +3094,9 @@ import {
             const oldT = rawItem.startTime.slice(11, 16);
             const newT = mod.startTime.slice(11, 16);
             if (oldT && newT && oldT !== newT) diffs.push(`시간: ${oldT} ➔ <span class="confirm-diff-highlight">${newT}</span>`);
+          }
+          if (mod.endTime && mod.endTime !== rawItem.endTime) {
+            diffs.push(`종료: <span class="confirm-diff-highlight">${escapeHtml(mod.endTime.slice(0, 16).replace('T', ' '))}</span>`);
           }
           if (mod.location && mod.location !== rawItem.location) {
             diffs.push(`장소: "${escapeHtml(rawItem.location || '없음')}" ➔ <span class="confirm-diff-highlight">"${escapeHtml(mod.location)}"</span>`);
@@ -3666,31 +3122,11 @@ import {
       });
 
       // 2. 숨김 항목 (deleted)
-      const handledDeletedKeys = new Set();
-      (pendingOverrides.deleted || new Set()).forEach(dKey => {
-        if (handledDeletedKeys.has(dKey)) return;
-        const item = allSchedules.find(s => (s.id && s.id === dKey) || (s._originKey && s._originKey === dKey) || getScheduleKey(s) === dKey || s.title === dKey);
-        const itemDedupKey = item ? (item.id || item._originKey || getScheduleKey(item)) : dKey;
-        if (handledDeletedKeys.has(itemDedupKey)) return;
-        handledDeletedKeys.add(itemDedupKey);
-        if (item) {
-          if (item.id) handledDeletedKeys.add(item.id);
-          if (item._originKey) handledDeletedKeys.add(item._originKey);
-          handledDeletedKeys.add(getScheduleKey(item));
-          if (item.title) handledDeletedKeys.add(item.title);
-        }
-        handledDeletedKeys.add(dKey);
-
-        let dateStr = '';
-        if (item && item.startTime) {
-          const d = new Date(item.startTime);
-          if (!isNaN(d.getTime())) dateStr = `${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
-        } else if (dKey.includes('_')) {
-          const part = dKey.split('_')[0];
-          if (part.length >= 10) dateStr = part.slice(5).replace('-', '.');
-        }
-
-        const titleStr = item ? item.title : (dKey.includes('_') ? dKey.split('_').slice(1).join('_') : dKey);
+      summary.deletedIds.forEach(dKey => {
+        const item = allSchedules.find(s => (s.id && s.id === dKey) || (s._originKey && s._originKey === dKey) || getScheduleKey(s) === dKey);
+        const customItem = draftOverrides.customSchedules && draftOverrides.customSchedules[dKey];
+        const dateStr = formatMmDd((item && item.startTime) || (customItem && customItem.startTime));
+        const titleStr = (item && item.title) || (customItem && customItem.title) || dKey;
         items.push({
           badgeText: '🗑️ 숨김',
           badgeClass: 'badge-del',
@@ -3701,46 +3137,32 @@ import {
       });
 
       // 3. 신규 등록 항목 (created)
-      (pendingOverrides.created || []).forEach(c => {
-        let dateStr = '';
-        if (c.startTime) {
-          const d = new Date(c.startTime);
-          if (!isNaN(d.getTime())) dateStr = `${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
-        }
+      summary.createdIds.forEach(cId => {
+        const c = draftOverrides.customSchedules[cId];
+        if (!c) return;
         items.push({
           badgeText: '✨ 등록',
           badgeClass: 'badge-new',
-          date: dateStr || '지정일',
+          date: formatMmDd(c.startTime) || '지정일',
           title: c.title,
           detailHtml: `<span style="color: #6ee7b7;">신규 일정 추가 (${escapeHtml(c.typeText || '기타')}${c.location ? ' · 📍 ' + escapeHtml(c.location) : ''})</span>`
         });
       });
 
-      // 4. 공식 원본 복구 항목 (restoredModified)
-      const handledRestoredKeys = new Set();
-      (pendingOverrides.restoredModified || new Set()).forEach(rKey => {
+      // 4. 공식 원본 복구 항목 (restored)
+      summary.restoredIds.forEach(rKey => {
         const item = allSchedules.find(s => (s.id && s.id === rKey) || (s._originKey && s._originKey === rKey) || getScheduleKey(s) === rKey);
-        const itemDedupKey = item ? (item.id || item._originKey || getScheduleKey(item)) : rKey;
-        if (handledRestoredKeys.has(itemDedupKey)) return;
-        handledRestoredKeys.add(itemDedupKey);
-
-        let dateStr = '';
-        if (item && item.startTime) {
-          const d = new Date(item.startTime);
-          if (!isNaN(d.getTime())) dateStr = `${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
-        }
-        const titleStr = item ? item.title : rKey;
         items.push({
           badgeText: '↩️ 복구',
           badgeClass: 'badge-confirmed',
-          date: dateStr || '지정일',
-          title: titleStr,
+          date: formatMmDd(item && item.startTime) || '지정일',
+          title: (item && item.title) || rKey,
           detailHtml: '<span style="color: #c4b5fd;">수정 내역 취소 및 공식 원본 데이터 복원</span>'
         });
       });
 
       // 5. 필터 규칙
-      if (pendingFilterRules) {
+      if (summary.filterChanged) {
         items.push({
           badgeText: '⚙️ 필터',
           badgeClass: 'badge-special',
@@ -3751,32 +3173,30 @@ import {
       }
 
       // 6. 파이프라인 수집기 운영 모드 및 승인 일정 변경
-      const isModeChanged = Boolean(basePipelineConfigSnapshot && basePipelineConfigSnapshot.mode !== currentPipelineConfig.mode);
-      const newlyApprovedIds = (currentPipelineConfig.approvedScheduleIds || []).filter(id => !(basePipelineConfigSnapshot && (basePipelineConfigSnapshot.approvedScheduleIds || []).includes(id)));
-
-      if (isModeChanged) {
+      const activeMode = getActivePipelineConfig().mode;
+      if (summary.modeChanged) {
         items.push({
           badgeText: '⚙️ 모드',
-          badgeClass: currentPipelineConfig.mode === 'auto' ? 'badge-new' : 'badge-special',
+          badgeClass: activeMode === 'auto' ? 'badge-new' : 'badge-special',
           date: '운영',
-          title: `수집기 운영 모드 변경: ${currentPipelineConfig.mode === 'auto' ? '⚡ 빠른 반영 (자동 배포)' : '🛡️ 관리자 검수 (승인 후 배포)'}`,
-          detailHtml: `<span style="color: ${currentPipelineConfig.mode === 'auto' ? '#6ee7b7' : '#fbbf24'};">수집 일정의 배포 방식이 ${currentPipelineConfig.mode === 'auto' ? '즉시 배포' : '검수 승인 배포'}로 전환됩니다.</span>`
+          title: `수집기 운영 모드 변경: ${activeMode === 'auto' ? '⚡ 빠른 반영 (자동 배포)' : '🛡️ 관리자 검수 (승인 후 배포)'}`,
+          detailHtml: `<span style="color: ${activeMode === 'auto' ? '#6ee7b7' : '#fbbf24'};">수집 일정의 배포 방식이 ${activeMode === 'auto' ? '즉시 배포' : '검수 승인 배포'}로 전환됩니다.</span>`
         });
       }
-      if (newlyApprovedIds.length > 0) {
+      if (summary.newlyApprovedIds.length > 0) {
         items.push({
           badgeText: '✅ 승인',
           badgeClass: 'badge-new',
           date: '검수',
-          title: `검수 대기 일정 ${newlyApprovedIds.length}건 배포 승인`,
-          detailHtml: `<span style="color: #6ee7b7;">선택한 ${newlyApprovedIds.length}건의 일정이 승인되어 사용자 앱에 공개 배포됩니다.</span>`
+          title: `검수 대기 일정 ${summary.newlyApprovedIds.length}건 배포 승인`,
+          detailHtml: `<span style="color: #6ee7b7;">선택한 ${summary.newlyApprovedIds.length}건의 일정이 승인되어 사용자 앱에 공개 배포됩니다.</span>`
         });
       }
 
       return items;
     }
 
-    // Gist에 최종 저장 및 반영 검증 (단일 진입 검수기 연동)
+    // Gist에 최종 저장 및 반영 검증 (v2.0 단일 상태 모델 + 3-Way 병합)
     async function onSaveToGistClick(options = {}) {
       const isPublish = Boolean(options && options.isPublish);
       const token = getStoredToken();
@@ -3800,7 +3220,7 @@ import {
       }
 
       try {
-        // 0. [원격 동시성 보호] 저장 직전 원격 Gist 최신본 실시간 조회 및 3-way 사전 병합
+        // 0. [원격 동시성 보호] 저장 직전 원격 Gist 최신본 실시간 조회
         let remoteOverrides = null;
         try {
           const latestRes = await fetch(`https://api.github.com/gists/${GIST_ID}?t=${Date.now()}`, {
@@ -3821,285 +3241,56 @@ import {
           console.warn('원격 최신본 실시간 조회 실패(오프라인/네트워크 일시 지연): 현재 메모리 기준으로 진행', fetchErr);
         }
 
-        // 원격 최신본이 확인되면 appliedOverrides와 3-way 병합
-        if (remoteOverrides) {
-          const remoteMem = parseOverridesV2IntoMemory(remoteOverrides);
+        // 1. 엔티티 스코프 3-Way 병합 (baseOverrides vs draftOverrides vs remoteOverrides)
+        const { mergedOverrides, conflicts } = mergeOverrides3Way(
+          baseOverrides,
+          draftOverrides,
+          remoteOverrides,
+          allSchedules
+        );
 
-          // [정책 5] 3-Way 지능형 충돌 해결: 내가 현재 수정한 내역(pendingOverrides.modified)과 원격 갱신 내역(remoteMem.modified)이 충돌할 때
-          // (진짜 동시 편집 충돌: 내가 작업하는 동안 원격이 실제로 변경되었고, 동시에 내 수정본과도 다를 때만 핀포인트 감지!)
-          const pendingKeys = Object.keys(pendingOverrides.modified || {});
-          const conflictingKeys = pendingKeys.filter(k => {
-            const remoteVal = remoteMem.modified[k];
-            const localVal = pendingOverrides.modified[k];
-            const baseVal = (baseOverridesSnapshot && baseOverridesSnapshot.modified) ? baseOverridesSnapshot.modified[k] : undefined;
+        if (conflicts.length > 0) {
+          const msg = `⚠️ [3-Way 편집 충돌 감지]\n원격에서 최근 수정된 ${conflicts.length}건의 일정과 현재 편집 내역이 충돌합니다.\n\n[확인]: 내가 수정한 내역을 유지하여 Gist에 반영합니다.\n[취소]: 원격 최신본을 유지하고 내 수정본을 롤백합니다.`;
+          const keepLocal = typeof window !== 'undefined' && typeof window.confirm === 'function' ? window.confirm(msg) : true;
+          if (!keepLocal) {
+            baseOverrides = normalizeOverridesV2(remoteOverrides, DEFAULT_FILTER_RULES);
+            draftOverrides = cloneOverridesV2(baseOverrides);
+            syncDerivedSchedules();
+            updatePipelineModeUI();
+            updateStagingBar();
+            renderSchedules();
 
-            const isRemoteChanged = JSON.stringify(remoteVal) !== JSON.stringify(baseVal);
-            const isLocalDifferent = JSON.stringify(localVal) !== JSON.stringify(remoteVal);
-            return isRemoteChanged && isLocalDifferent;
-          });
-
-          if (conflictingKeys.length > 0) {
-            const msg = `⚠️ [3-Way 편집 충돌 감지]\n원격에서 최근 수정된 ${conflictingKeys.length}건의 일정과 현재 편집 내역이 충돌합니다.\n\n[확인]: 내가 수정한 내역을 유지하여 Gist에 반영합니다.\n[취소]: 원격 최신본을 유지하고 내 수정본을 롤백합니다.`;
-            const keepLocal = typeof window !== 'undefined' && typeof window.confirm === 'function' ? window.confirm(msg) : true;
-            if (!keepLocal) {
-              // 관리자가 원격 최신본을 선택한 경우:
-              // 1) 로컬 충돌 수정본 폐기
-              conflictingKeys.forEach(k => {
-                delete pendingOverrides.modified[k];
-              });
-
-              // 2) 원격 최신본으로 appliedOverrides 동기화 및 롤백 반영
-              appliedOverrides = remoteMem;
-              updateStagingBar();
-              await loadSchedules();
-
-              // 3) 버튼 복원 및 저장 프로세스 즉시 중단
-              if (commitBtn) {
-                commitBtn.innerHTML = '<span>💾</span> 저장 적용';
-                commitBtn.disabled = false;
-              }
-              showToast('원격 최신본으로 동기화되어 충돌 내역이 롤백되었습니다.');
-              return; // ⚠️ Gist 저장 중단!
+            if (commitBtn) {
+              commitBtn.innerHTML = '<span>💾</span> 저장 적용';
+              commitBtn.disabled = false;
             }
-          }
-
-          remoteMem.deleted.forEach(d => appliedOverrides.deleted.add(d));
-          appliedOverrides.deletedLinks = { ...appliedOverrides.deletedLinks, ...remoteMem.deletedLinks };
-          appliedOverrides.modified = { ...appliedOverrides.modified, ...remoteMem.modified };
-          remoteMem.created.forEach(rc => {
-            const rcId = rc.id || getScheduleKey(rc);
-            if (!appliedOverrides.created.some(ac => (ac.id && ac.id === rcId) || getScheduleKey(ac) === rcId)) {
-              appliedOverrides.created.push(rc);
-            }
-          });
-
-          if (remoteOverrides.pipelineConfig && typeof remoteOverrides.pipelineConfig === 'object') {
-            const remoteApproved = Array.isArray(remoteOverrides.pipelineConfig.approvedScheduleIds) ? remoteOverrides.pipelineConfig.approvedScheduleIds : [];
-            const localApproved = Array.isArray(currentPipelineConfig.approvedScheduleIds) ? currentPipelineConfig.approvedScheduleIds : [];
-            currentPipelineConfig.approvedScheduleIds = Array.from(new Set([...localApproved, ...remoteApproved]));
-          }
-        }
-
-        // 1. 기존 Gist에 있던 appliedOverrides와 새로 수정한 pendingOverrides를 스마트 병합 (1일정 1수정본)
-        const mergedDeleted = new Set([...appliedOverrides.deleted, ...pendingOverrides.deleted]);
-        const mergedModified = { ...appliedOverrides.modified, ...pendingOverrides.modified };
-
-        // modified 안에 남아있던 _isCustom 격리 항목을 created로 승격 및 modified에서 제거
-        const mergedCreatedMap = new Map();
-        [...appliedOverrides.created, ...pendingOverrides.created].forEach(c => {
-          const cKey = c.id || getScheduleKey(c);
-          mergedCreatedMap.set(cKey, { ...c, _isCustom: true });
-        });
-
-        Object.entries(mergedModified).forEach(([mKey, mVal]) => {
-          if (mVal && (mVal._isCustom || (mKey && String(mKey).startsWith('custom_')))) {
-            mergedCreatedMap.set(mKey, { ...mVal, _originKey: mKey, _isCustom: true });
-            delete mergedModified[mKey];
-          }
-        });
-
-        // 삭제 대상 일정의 기존 linkedScheduleIds 백업 (저장 시 대칭 링크 유실 방지, 오프라인 시에도 appliedOverrides.deletedLinks 보존)
-        const preDeleteLinksMap = new Map();
-        mergedDeleted.forEach(dKey => {
-          const candidates = [];
-          const storedDeletedLinks = appliedOverrides.deletedLinks && appliedOverrides.deletedLinks[dKey];
-          if (Array.isArray(storedDeletedLinks)) {
-            candidates.push(...storedDeletedLinks);
-          }
-          if (mergedModified[dKey] && Array.isArray(mergedModified[dKey].linkedScheduleIds)) {
-            candidates.push(...mergedModified[dKey].linkedScheduleIds);
-          }
-          const liveItem = allSchedules.find(item => item && (item.id === dKey || item._originKey === dKey || getScheduleKey(item) === dKey));
-          if (liveItem && Array.isArray(liveItem.linkedScheduleIds)) {
-            candidates.push(...liveItem.linkedScheduleIds);
-          }
-          const normalized = normalizeLinkedScheduleIds(candidates, dKey);
-          if (normalized.length > 0) {
-            preDeleteLinksMap.set(dKey, normalized);
-          }
-        });
-
-        // 삭제 대상에 포함된 키는 mergedModified에서 완전 제거
-        mergedDeleted.forEach(dKey => {
-          delete mergedModified[dKey];
-        });
-
-        // 원본으로 복구된 항목들은 mergedModified에서 완전 제거
-        if (pendingOverrides.restoredModified && pendingOverrides.restoredModified.size > 0) {
-          pendingOverrides.restoredModified.forEach(rKey => {
-            delete mergedModified[rKey];
-          });
-        }
-
-        // created 항목 처리 (custom_ prefix 고정 및 isDeleted 상태 반영)
-        const finalCreated = Array.from(mergedCreatedMap.values()).map(c => {
-          const isDel = Boolean(
-            (c.id && mergedDeleted.has(c.id)) ||
-            c.isDeleted ||
-            c._isDeleted
-          );
-          return {
-            ...c,
-            isDeleted: isDel
-          };
-        });
-
-        // v2.0 정규 형식 빌드 (Single Source of Truth, 순수 Diff만 보존)
-        const customSchedules = {};
-        finalCreated.forEach(c => {
-          const id = (c.id && String(c.id).startsWith('custom_'))
-            ? c.id
-            : `custom_${(c.startTime || '').slice(2, 10).replace(/-/g, '') || 'manual'}_${Math.random().toString(36).slice(2, 8)}`;
-          customSchedules[id] = { ...c, id, _isCustom: true, isDeleted: Boolean(c.isDeleted) };
-        });
-
-        const sourceOverrides = {};
-        // 1) 삭제 일정 등록 (Canonical 접두사 검증 가드 및 Falsy 필터링 - SEC-03, custom_은 customSchedules 단일 SSOT 유지)
-        const validIdPrefixRegex = /^(custom_|blip_|mnet_|yt_)/;
-        mergedDeleted.forEach(dKey => {
-          if (!dKey || typeof dKey !== 'string' || !dKey.trim()) return;
-          if (!validIdPrefixRegex.test(dKey)) {
-            console.warn(`[SEC-03] 비표준 삭제 키 제외: ${dKey}`);
+            showToast('원격 최신본으로 동기화되어 충돌 내역이 롤백되었습니다.');
             return;
           }
-          if (dKey.startsWith('custom_')) return;
-          sourceOverrides[dKey] = { isDeleted: true };
-        });
-
-        // 2) 수정 일정 등록 (공식 불변 원본과 비교하여 실제 달라진 속성만 diff로 추출)
-        // ⚠️ [SSOT 원칙]: 비교 대상은 과거 오버라이드 조각이나 부분 수정 내역이 아니라,
-        // 해당 일정 ID 기준 allSchedules의 현재 최종 실체(Full Entity)와 마스터 크롤링 원본(baseItem)을 1:1 대조!
-        const rawList = (Array.isArray(rawBaseSchedules) && rawBaseSchedules.length > 0) ? rawBaseSchedules : (window.rawBaseSchedules || []);
-        
-        // mergedModified 내 각 항목을 allSchedules의 최신 실체로 온전히 채움 (파편 비교 원천 차단)
-        Object.keys(mergedModified).forEach(key => {
-          const liveItem = allSchedules.find(item => item && (item.id === key || item._originKey === key || getScheduleKey(item) === key));
-          if (liveItem) {
-            mergedModified[key] = { ...liveItem };
-          }
-        });
-
-        Object.entries(mergedModified).forEach(([mKey, mVal]) => {
-          if (!mKey || typeof mKey !== 'string' || !mKey.trim()) return;
-          if (sourceOverrides[mKey] && sourceOverrides[mKey].isDeleted) return;
-
-          // 기준 객체: 순수 마스터 크롤링 원본 (DEFECT-01 불변성 준수)
-          const baseItem = rawList.find(s => s && (s.id === mKey || s._originKey === mKey || getScheduleKey(s) === mKey));
-          // 비교 대상: allSchedules의 온전한 최종 실체
-          const targetItem = mVal;
-
-          const diff = computePureDiff(baseItem, targetItem);
-          if (diff) {
-            sourceOverrides[mKey] = diff;
-          }
-        });
-
-        // 3) 삭제 일정의 기존 및 활성 호스트 대칭 링크(linkedScheduleIds) 보존
-        // allSchedules 기반 실제 활성 호스트 링크 상태를 함께 전달하여 computePureDiff === null 언링크 시에도 유령 링크 제거
-        const liveActiveHostLinks = new Map();
-        allSchedules.forEach(item => {
-          if (!item || item._isDeleted) return;
-          const liveId = item.id || item._originKey || getScheduleKey(item);
-          if (!liveId || typeof liveId !== 'string' || mergedDeleted.has(liveId)) return;
-          liveActiveHostLinks.set(liveId, normalizeLinkedScheduleIds(item.linkedScheduleIds || [], liveId));
-        });
-        preserveDeletedLinkedScheduleIds(sourceOverrides, customSchedules, remoteOverrides, preDeleteLinksMap, liveActiveHostLinks);
-
-        // [Circuit Breaker: 안전 차단기] 기존 원격 또는 로컬 기준선 대비 비정상 데이터/연결 급감 방어 가드 (Fail-Closed)
-        const baselineSourceCount = (remoteOverrides && remoteOverrides.sourceOverrides && typeof remoteOverrides.sourceOverrides === 'object')
-          ? Object.keys(remoteOverrides.sourceOverrides).length
-          : (appliedOverrides && appliedOverrides.modified)
-            ? (Object.keys(appliedOverrides.modified).length + (appliedOverrides.deleted ? appliedOverrides.deleted.size : 0))
-            : 0;
-
-        const baselineCustomCount = (remoteOverrides && remoteOverrides.customSchedules && typeof remoteOverrides.customSchedules === 'object')
-          ? Object.keys(remoteOverrides.customSchedules).length
-          : (appliedOverrides && Array.isArray(appliedOverrides.created))
-            ? appliedOverrides.created.length
-            : 0;
-
-        const newSourceCount = Object.keys(sourceOverrides).length;
-        const newCustomCount = Object.keys(customSchedules).length;
-
-        // 1) 대규모 데이터셋 (100건 이상) 보호: 30% 이상 급감 차단
-        if (baselineSourceCount >= 100 && newSourceCount < baselineSourceCount * 0.7) {
-          throw new Error(`[안전 차단기] 비정상적 데이터 급감 감지: 기존 기준 ${baselineSourceCount}건 중 ${newSourceCount}건만 감지되어 저장이 긴급 차단되었습니다.`);
-        }
-        // 2) 중소규모 데이터셋 (10~99건) 보호: 50% 이상 급감 차단
-        if (baselineSourceCount >= 10 && baselineSourceCount < 100 && newSourceCount < baselineSourceCount * 0.5) {
-          throw new Error(`[안전 차단기] 비정상적 데이터 급감 감지: 기존 기준 ${baselineSourceCount}건 중 ${newSourceCount}건만 감지되어 저장이 긴급 차단되었습니다.`);
-        }
-        // 3) 커스텀 일정 (10건 이상) 급감 차단
-        if (baselineCustomCount >= 10 && newCustomCount < baselineCustomCount * 0.5) {
-          throw new Error(`[안전 차단기] 커스텀 일정 급감 감지: 기존 기준 ${baselineCustomCount}건 중 ${newCustomCount}건만 감지되어 저장이 긴급 차단되었습니다.`);
         }
 
-        // 4) 연결 일정(linkedScheduleIds) 보유 건수 급감 차단 (DEF-02: sourceOverrides + customSchedules 통합 집계)
-        let remoteLinkCount = 0;
-        if (remoteOverrides && typeof remoteOverrides === 'object') {
-          if (remoteOverrides.sourceOverrides && typeof remoteOverrides.sourceOverrides === 'object') {
-            Object.values(remoteOverrides.sourceOverrides).forEach(v => {
-              if (v && Array.isArray(v.linkedScheduleIds) && v.linkedScheduleIds.length > 0) remoteLinkCount++;
-            });
-          }
-          if (remoteOverrides.customSchedules && typeof remoteOverrides.customSchedules === 'object') {
-            Object.values(remoteOverrides.customSchedules).forEach(v => {
-              if (v && Array.isArray(v.linkedScheduleIds) && v.linkedScheduleIds.length > 0) remoteLinkCount++;
-            });
-          }
-        }
+        // 2. 안전 차단기(Circuit Breaker) 검증
+        evaluateCircuitBreaker(
+          remoteOverrides,
+          baseOverrides,
+          mergedOverrides.sourceOverrides,
+          mergedOverrides.customSchedules
+        );
 
-        let localLinkCount = 0;
-        if (appliedOverrides) {
-          if (appliedOverrides.modified) {
-            Object.values(appliedOverrides.modified).forEach(v => {
-              if (v && Array.isArray(v.linkedScheduleIds) && v.linkedScheduleIds.length > 0) localLinkCount++;
-            });
-          }
-          if (Array.isArray(appliedOverrides.created)) {
-            appliedOverrides.created.forEach(v => {
-              if (v && Array.isArray(v.linkedScheduleIds) && v.linkedScheduleIds.length > 0) localLinkCount++;
-            });
-          }
-        }
+        // 3. v2.0 단일 상태 객체 직렬화 및 PATCH
+        const nextPayloadBody = {
+          version: '2.0.0',
+          updatedAt: new Date().toISOString(),
+          pipelineConfig: mergedOverrides.pipelineConfig,
+          filterRules: mergedOverrides.filterRules,
+          customSchedules: mergedOverrides.customSchedules,
+          sourceOverrides: mergedOverrides.sourceOverrides
+        };
 
-        const baselineLinkCount = Math.max(remoteLinkCount, localLinkCount);
-
-        let newLinkCount = 0;
-        Object.values(sourceOverrides).forEach(v => {
-          if (v && Array.isArray(v.linkedScheduleIds) && v.linkedScheduleIds.length > 0) newLinkCount++;
-        });
-        Object.values(customSchedules).forEach(v => {
-          if (v && Array.isArray(v.linkedScheduleIds) && v.linkedScheduleIds.length > 0) newLinkCount++;
-        });
-
-        // 4) 연결 일정(linkedScheduleIds) 보유 건수 급감 차단 (SEC-02 전 구간 방어)
-        if (baselineLinkCount >= 30 && newLinkCount < baselineLinkCount * 0.7) {
-          throw new Error(`[안전 차단기] 연결 일정 급감 감지: 기존 ${baselineLinkCount}개 연결 중 ${newLinkCount}개만 감지되어 저장이 긴급 차단되었습니다.`);
-        }
-        if (baselineLinkCount >= 10 && baselineLinkCount < 30 && newLinkCount < baselineLinkCount * 0.5) {
-          throw new Error(`[안전 차단기] 연결 일정 소규모 급감 감지: 기존 ${baselineLinkCount}개 연결 중 ${newLinkCount}개만 감지되어 저장이 긴급 차단되었습니다.`);
-        }
-        if (baselineLinkCount >= 5 && baselineLinkCount < 10 && newLinkCount < 3) {
-          throw new Error(`[안전 차단기] 연결 일정 전멸 위험 감지: 기존 ${baselineLinkCount}개 연결 중 ${newLinkCount}개만 감지되어 저장이 긴급 차단되었습니다.`);
-        }
-
-        const finalFilterRules = pendingFilterRules || currentFilterRules;
-
-        // -------------------------------------------------------------
-        // 오버라이드 단독 안전 저장 (사용자 배포본 schedules.json / core.json 직접 덮어쓰기 배제)
-        // -------------------------------------------------------------
         const payload = {
           files: {
-            "schedule-overrides.json": {
-              content: JSON.stringify({
-                version: "2.0.0",
-                updatedAt: new Date().toISOString(),
-                pipelineConfig: currentPipelineConfig,
-                filterRules: finalFilterRules,
-                customSchedules,
-                sourceOverrides
-              })
+            'schedule-overrides.json': {
+              content: JSON.stringify(nextPayloadBody)
             }
           }
         };
@@ -4118,87 +3309,25 @@ import {
           throw new Error(`저장 실패 (HTTP ${res.status}). 토큰 권한(gist scope)을 확인해 주세요.`);
         }
 
-        // [중요!] Gist 서버 응답 본문에서 실제 기록된 파일 내용을 직접 확인 & 검증!
         const savedGist = await res.json();
         const savedFile = savedGist.files && savedGist.files['schedule-overrides.json'];
         if (!savedFile) {
           throw new Error('Gist에 파일이 생성되지 않았습니다.');
         }
 
-        // GitHub Gist API는 파일 크기/수정 누적 시 truncated: true로 본문(content)을 생략할 수 있음
-        // 3계층 Fail-Safe: extractGistFileContent (인라인/savedFile.raw_url 캐시버스팅) -> 확정 전송된 payload Fallback
         let confirmedOverrides = await extractGistFileContent(savedFile);
-
         if (!confirmedOverrides) {
-          try {
-            confirmedOverrides = JSON.parse(payload.files['schedule-overrides.json'].content);
-          } catch (payloadErr) {
-            throw new Error('저장된 오버라이드 데이터를 파싱할 수 없습니다.');
-          }
+          confirmedOverrides = nextPayloadBody;
         }
 
-        // 2. Gist 반영이 확인된 데이터로 appliedOverrides 확정 (v2.0 정규 파서 적용) 및 기준 스냅샷 동기화
-        appliedOverrides = parseOverridesV2IntoMemory(confirmedOverrides);
-        updateBaseOverridesSnapshot(appliedOverrides);
-
-        if (confirmedOverrides.pipelineConfig && typeof confirmedOverrides.pipelineConfig === 'object') {
-          currentPipelineConfig = {
-            mode: confirmedOverrides.pipelineConfig.mode || 'auto',
-            approvedScheduleIds: Array.isArray(confirmedOverrides.pipelineConfig.approvedScheduleIds)
-              ? [...confirmedOverrides.pipelineConfig.approvedScheduleIds]
-              : []
-          };
-        }
-        updateBasePipelineConfigSnapshot(currentPipelineConfig);
+        // 4. 확정 응답으로 baseOverrides & draftOverrides 동기화 후 단일 파생 재렌더
+        baseOverrides = normalizeOverridesV2(confirmedOverrides, DEFAULT_FILTER_RULES);
+        draftOverrides = cloneOverridesV2(baseOverrides);
+        syncDerivedSchedules();
         updatePipelineModeUI();
-
-        // 3. 대기열(pendingOverrides) 비우기 & 필터 규칙 확정
-        pendingOverrides = { modified: {}, deleted: new Set(), created: [], restoredModified: new Set() };
-        if (pendingFilterRules) {
-          currentFilterRules = { ...pendingFilterRules };
-          pendingFilterRules = null;
-        }
-
-        // 4. 화면 목록에 확정 반영 덮어쓰기 & re-render (수정 대기 뱃지 -> [수정됨] 초록 뱃지로 확정)
-        allSchedules = allSchedules.map(item => {
-          const originKey = item._originKey || item.id || getScheduleKey(item);
-          const mod = findMatchingOverride(item, appliedOverrides.modified);
-          if (mod) {
-            Object.assign(item, mod);
-            item._originKey = originKey;
-            item._isModified = true;
-          }
-          if ((item.id && appliedOverrides.deleted.has(item.id)) ||
-              (item._originKey && appliedOverrides.deleted.has(item._originKey)) ||
-              appliedOverrides.deleted.has(originKey)) {
-            item._isDeleted = true;
-          }
-          return item;
-        });
-
-        // custom 일정이 allSchedules에 온전히 남아있는지 확인 및 보강
-        appliedOverrides.created.forEach(c => {
-          const cKey = c.id || getScheduleKey(c);
-          const existing = allSchedules.find(s => (s.id && s.id === c.id) || getScheduleKey(s) === cKey);
-          if (existing) {
-            Object.assign(existing, c);
-            existing._isCustom = true;
-            if (c.isDeleted || (c.id && appliedOverrides.deleted.has(c.id)) || appliedOverrides.deleted.has(cKey)) {
-              existing._isDeleted = true;
-            }
-          } else {
-            allSchedules.unshift({
-              ...c,
-              _isCustom: true,
-              _originKey: cKey,
-              _isDeleted: Boolean(c.isDeleted || (c.id && appliedOverrides.deleted.has(c.id)) || appliedOverrides.deleted.has(cKey))
-            });
-          }
-        });
-
         renderSchedules();
 
-        // 5. 하단바 표시 즉시 변경: "수정 대기" -> "✅ Gist 반영 완료 (N건)"
+        // 5. 하단바 완료 피드백
         const stagingBar = document.getElementById('stagingBar');
         stagingBar.style.borderColor = 'var(--accent-green)';
         stagingBar.style.boxShadow = '0 0 25px rgba(16, 185, 129, 0.45)';
@@ -4233,7 +3362,6 @@ import {
           showToast('💾 오버라이드 델타만 Gist에 안전하게 임시 저장되었습니다. (사용자 배포본 영향 없음)', 3000);
         }
 
-        // 1.8초 동안 반영 완료 피드백을 보여준 뒤 자연스럽게 닫음
         setTimeout(() => {
           stagingBar.classList.remove('visible');
           setTimeout(() => {
@@ -4241,7 +3369,6 @@ import {
             restoreStagingBarMarkup();
           }, 300);
         }, 1800);
-
       } catch (err) {
         alert('⚠️ 저장 중 오류: ' + err.message);
         if (commitBtn) {
@@ -4253,17 +3380,11 @@ import {
 
     function onResetStagingClick() {
       if (confirm('모든 수정 대기 내역을 초기화하시겠습니까?')) {
-        pendingOverrides = { modified: {}, deleted: new Set(), created: [], restoredModified: new Set() };
-        pendingFilterRules = null;
-        if (basePipelineConfigSnapshot) {
-          currentPipelineConfig = {
-            mode: basePipelineConfigSnapshot.mode || 'auto',
-            approvedScheduleIds: [...(basePipelineConfigSnapshot.approvedScheduleIds || [])]
-          };
-          updatePipelineModeUI();
-        }
+        draftOverrides = cloneOverridesV2(baseOverrides);
+        syncDerivedSchedules();
+        updatePipelineModeUI();
         updateStagingBar();
-        loadSchedules();
+        renderSchedules();
       }
     }
 
@@ -4282,8 +3403,7 @@ import {
       const detailed = buildDetailedChangesList();
       if (detailed.length > 0) {
         if (confirm(`저장 대기 중인 수정 내역이 ${detailed.length}건 있습니다.\n원격 최신본으로 새로고침하여 대기 내역을 모두 초기화(롤백)하시겠습니까?`)) {
-          pendingOverrides = { modified: {}, deleted: new Set(), created: [], restoredModified: new Set() };
-          pendingFilterRules = null;
+          draftOverrides = cloneOverridesV2(baseOverrides);
           updateStagingBar();
           loadSchedules();
         }
@@ -4473,14 +3593,6 @@ import {
       });
     });
 
-    document.getElementById('btnResetStaging').addEventListener('click', () => {
-      if (confirm('모든 수정 대기 내역을 초기화하시겠습니까?')) {
-        pendingOverrides = { modified: {}, deleted: new Set(), created: [], restoredModified: new Set() };
-        updateStagingBar();
-        loadSchedules();
-      }
-    });
-
     // -------------------------------------------------------------
     // 실시간 폼 카드 미리보기 (사용자 사이드패널 뷰)
     // -------------------------------------------------------------
@@ -4505,6 +3617,7 @@ import {
       const title = document.getElementById('formTitle')?.value?.trim() || '';
       const dateVal = document.getElementById('formDate')?.value || '';
       const timeVal = document.getElementById('formTime')?.value || '';
+      const endDateVal = document.getElementById('formEndDate')?.value || '';
       const typeVal = document.getElementById('formType')?.value || '기타';
       const channelVal = document.getElementById('formChannel')?.value?.trim() || '';
       const locationVal = document.getElementById('formLocation')?.value?.trim() || '';
@@ -4518,6 +3631,10 @@ import {
         const mm = String(m).padStart(2, '0');
         const dd = String(d).padStart(2, '0');
         dateLabel = (y !== nowY) ? `'${String(y).slice(2)}.${mm}/${dd}` : `${mm}/${dd}`;
+        if (endDateVal && endDateVal > dateVal) {
+          const [, em, ed] = endDateVal.split('-').map(Number);
+          dateLabel += `~${String(em).padStart(2, '0')}/${String(ed).padStart(2, '0')}`;
+        }
 
         if (timeVal) {
           const [h, min] = timeVal.split(':').map(Number);
@@ -4551,6 +3668,8 @@ import {
       const title = document.getElementById('formTitle')?.value?.trim() || '';
       const dateVal = document.getElementById('formDate')?.value || '';
       const timeVal = document.getElementById('formTime')?.value || '';
+      const endDateVal = document.getElementById('formEndDate')?.value || '';
+      const endTimeVal = document.getElementById('formEndTime')?.value || '';
       const typeVal = document.getElementById('formType')?.value || '기타';
       const channelVal = document.getElementById('formChannel')?.value?.trim() || '';
       const locationVal = document.getElementById('formLocation')?.value?.trim() || '';
@@ -4568,10 +3687,17 @@ import {
           isAllday = true;
         }
       }
+      let endTime = undefined;
+      if (endDateVal) {
+        endTime = `${endDateVal}T${endTimeVal || '23:59'}:00`;
+      } else if (endTimeVal && dateVal) {
+        endTime = `${dateVal}T${endTimeVal}:00`;
+      }
 
       const item = {
         title: title || '제목 없음',
         startTime: startTime,
+        ...(endTime ? { endTime } : {}),
         isAllday: isAllday,
         typeText: typeVal,
         channel: channelVal,
@@ -4589,7 +3715,7 @@ import {
       livePreviewCard.addEventListener('click', showCurrentFormDetailPreview);
     }
 
-    ['formTitle', 'formDate', 'formTime', 'formType', 'formChannel', 'formLocation', 'formMessage', 'formUrl'].forEach(id => {
+    ['formTitle', 'formDate', 'formTime', 'formEndDate', 'formEndTime', 'formType', 'formChannel', 'formLocation', 'formMessage', 'formUrl'].forEach(id => {
       const el = document.getElementById(id);
       if (el) {
         el.addEventListener('input', updateFormLivePreview);
@@ -4653,27 +3779,25 @@ import {
       }
     }
 
-    // 변경 대조표 (Diff Engine) 렌더러
+    // 변경 대조표 (Diff Engine) 렌더러 (v2.0 단일 상태 모델 기반)
     function renderInspectorDiff() {
       const summaryEl = document.getElementById('inspectorDiffSummary');
       const listEl = document.getElementById('inspectorDiffList');
       if (!summaryEl || !listEl) return;
 
-      const createdItems = pendingOverrides.created || [];
-      const deletedKeys = Array.from(pendingOverrides.deleted || []);
-      const modifiedMap = pendingOverrides.modified || {};
-      const modifiedKeys = Object.keys(modifiedMap);
+      const summary = computeStagingSummary(baseOverrides, draftOverrides);
+      const draftSrc = draftOverrides.sourceOverrides || {};
+      const draftCustom = draftOverrides.customSchedules || {};
+      const createdItems = summary.createdIds.map(id => draftCustom[id]).filter(Boolean);
+      const deletedKeys = summary.deletedIds;
+      const modifiedKeys = summary.modifiedIds;
 
       // 수정 내역에서 실질적 변경 필드 분석
       const diffModItems = [];
-      const handledModKeys = new Set();
       modifiedKeys.forEach(mKey => {
-        if (handledModKeys.has(mKey)) return;
-        const mod = modifiedMap[mKey];
-        const orig = allSchedules.find(s => (s.id && s.id === mKey) || (s._originKey && s._originKey === mKey) || getScheduleKey(s) === mKey);
-        const itemDedupKey = orig ? (orig.id || getScheduleKey(orig)) : mKey;
-        handledModKeys.add(itemDedupKey);
-
+        const mod = draftSrc[mKey] || draftCustom[mKey] || {};
+        const orig = (Array.isArray(rawBaseSchedules) ? rawBaseSchedules.find(b => b && b.id === mKey) : null) ||
+          allSchedules.find(s => (s.id && s.id === mKey) || (s._originKey && s._originKey === mKey));
         const changes = [];
         if (orig) {
           if (mod.title !== undefined && mod.title !== orig.title) {
@@ -4681,6 +3805,9 @@ import {
           }
           if (mod.startTime !== undefined && mod.startTime !== orig.startTime) {
             changes.push({ field: '일시', before: orig.startTime || '(없음)', after: mod.startTime });
+          }
+          if (mod.endTime !== undefined && mod.endTime !== orig.endTime) {
+            changes.push({ field: '종료', before: orig.endTime || '(없음)', after: mod.endTime });
           }
           if (mod.channel !== undefined && mod.channel !== orig.channel) {
             changes.push({ field: '채널', before: orig.channel || '(없음)', after: mod.channel || '(제거됨)' });
@@ -4698,31 +3825,24 @@ import {
           changes.push({ field: '상세', before: '수정 대기', after: '값 변경됨' });
         }
         diffModItems.push({
-          key: itemDedupKey,
+          key: mKey,
           title: (mod && mod.title) || (orig && orig.title) || mKey,
-          changes: changes
+          changes
         });
       });
 
       // 삭제 내역 분석
-      const diffDelItems = [];
-      const handledDels = new Set();
-      deletedKeys.forEach(dKey => {
-        if (handledDels.has(dKey)) return;
-        const orig = allSchedules.find(s => (s.id && s.id === dKey) || (s._originKey && s._originKey === dKey) || getScheduleKey(s) === dKey);
-        const itemKey = orig ? (orig.id || getScheduleKey(orig)) : dKey;
-        diffDelItems.push({
-          key: itemKey,
+      const diffDelItems = deletedKeys.map(dKey => {
+        const orig = allSchedules.find(s => (s.id && s.id === dKey) || (s._originKey && s._originKey === dKey));
+        return {
+          key: dKey,
           title: (orig && orig.title) || dKey,
           startTime: (orig && orig.startTime) || ''
-        });
-        handledDels.add(itemKey);
+        };
       });
 
-      // 4) 운영 모드 및 승인 일정 변경 감지
-      const isModeChanged = Boolean(basePipelineConfigSnapshot && basePipelineConfigSnapshot.mode !== currentPipelineConfig.mode);
-      const newlyApprovedIds = (currentPipelineConfig.approvedScheduleIds || []).filter(id => !(basePipelineConfigSnapshot && (basePipelineConfigSnapshot.approvedScheduleIds || []).includes(id)));
-
+      const isModeChanged = summary.modeChanged;
+      const newlyApprovedIds = summary.newlyApprovedIds;
       const totalCount = createdItems.length + diffModItems.length + diffDelItems.length + (isModeChanged ? 1 : 0) + newlyApprovedIds.length;
 
       summaryEl.innerHTML = `
@@ -4754,10 +3874,10 @@ import {
               <span style="font-size: 11px; color: var(--text-muted);">수집기 배포 방식</span>
             </div>
             <div style="font-size: 13px; font-weight: 600; color: #fff;">
-              ${basePipelineConfigSnapshot?.mode === 'auto' ? '⚡ 빠른 반영' : '🛡️ 관리자 검수'} ➔ <span style="color: ${currentPipelineConfig.mode === 'auto' ? '#4ade80' : '#fbbf24'};">${currentPipelineConfig.mode === 'auto' ? '⚡ 빠른 반영' : '🛡️ 관리자 검수'}</span>
+              ${baseOverrides.pipelineConfig?.mode === 'auto' ? '⚡ 빠른 반영' : '🛡️ 관리자 검수'} ➔ <span style="color: ${getActivePipelineConfig().mode === 'auto' ? '#4ade80' : '#fbbf24'};">${getActivePipelineConfig().mode === 'auto' ? '⚡ 빠른 반영' : '🛡️ 관리자 검수'}</span>
             </div>
             <div style="font-size: 11px; color: #94a3b8;">
-              ${currentPipelineConfig.mode === 'auto' ? '수집된 일정이 검수 없이 사용자 앱에 즉시 공개 배포됩니다.' : '수집된 일정이 배포 보류되며 관리자 승인 후 배포됩니다.'}
+              ${getActivePipelineConfig().mode === 'auto' ? '수집된 일정이 검수 없이 사용자 앱에 즉시 공개 배포됩니다.' : '수집된 일정이 배포 보류되며 관리자 승인 후 배포됩니다.'}
             </div>
           </div>
         `;
@@ -4849,29 +3969,32 @@ import {
       const monthEnd = new Date(year, month + 1, 0, 23, 59, 59).getTime();
 
       // 필터 규칙
-      const activeRules = pendingFilterRules || currentFilterRules;
+      const activeRules = getActiveFilterRules();
       const filterEnabled = activeRules.enabled !== false;
       const excludeShorts = activeRules.excludeShorts !== false;
       const excludeTypes = Array.isArray(activeRules.excludeTypes) ? activeRules.excludeTypes : [];
       const excludeChannels = Array.isArray(activeRules.excludeChannels) ? activeRules.excludeChannels : [];
       const excludeKeywords = Array.isArray(activeRules.excludeKeywords) ? activeRules.excludeKeywords : DEFAULT_EXCLUDE_KEYWORDS;
 
+      const draftSrc = draftOverrides.sourceOverrides || {};
+      const pipelineCfg = getActivePipelineConfig();
+
       // 1. 유효 일정 추출 (삭제된 일정 완전 제외)
       const validItems = allSchedules.filter(item => {
         if (!item || !item.startTime) return false;
         const key = getScheduleKey(item);
-        if (pendingOverrides.deleted.has(key) || item._isDeleted) return false;
+        if (item._isDeleted || item.isDeleted || (draftSrc[key] && draftSrc[key].isDeleted)) return false;
 
         const d = new Date(item.startTime);
         const startT = d.getTime();
         const endT = item.endTime ? new Date(item.endTime).getTime() : startT;
         if (!(startT <= monthEnd && endT >= monthStart)) return false;
 
-        const isProtected = item._isCustom || (item.id && String(item.id).startsWith('custom_')) || (pendingOverrides && pendingOverrides.modified && pendingOverrides.modified[item.id]) || (appliedOverrides && appliedOverrides.modified && appliedOverrides.modified[item.id]);
+        const isProtected = item._isCustom || (item.id && String(item.id).startsWith('custom_')) || Boolean(draftSrc[item.id] || draftSrc[key]);
 
         // 관리자 검수 모드(review)에서는 승인되지 않은 일반 수집 일정은 사용자 뷰에서 배제
-        const isApproved = (currentPipelineConfig.approvedScheduleIds || []).includes(item.id || key);
-        if (currentPipelineConfig.mode === 'review' && !isProtected && !isApproved) {
+        const isApproved = (pipelineCfg.approvedScheduleIds || []).includes(item.id || key);
+        if (pipelineCfg.mode === 'review' && !isProtected && !isApproved) {
           return false;
         }
 
@@ -5306,20 +4429,26 @@ import {
     // 인라인 이벤트 및 콘솔 디버깅·테스트용 함수 전역 노출 (<script type="module"> 스코프 대응)
     Object.assign(window, {
       appendNextMonth,
+      applyEditToDraft,
       approveScheduleItem,
       buildScheduleClusterTransitive,
       clearSearchState,
       clearUrlMetaPreview,
       closeUpdDetail,
       computePureDiff,
+      computeStagingSummary,
       copyScheduleId,
       decodeHtmlEntities,
+      deriveSchedules,
       determineClusterPrimary,
+      evaluateCircuitBreaker,
       extractGistFileContent,
       fillFromLinkedSchedule,
       markAllNewSchedulesAsRead,
       markNewScheduleAsRead,
+      mergeOverrides3Way,
       normalizeLinkedScheduleIds,
+      normalizeOverridesV2,
       openDetailModalByKey,
       openEditModalByKey,
       prependPrevMonth,
@@ -5331,6 +4460,7 @@ import {
       setClusterPrimary,
       showCurrentFormDetailPreview,
       synthesizeCluster,
+      toggleClusterDeleteInDraft,
       toggleDeleteItem,
       toggleFilterOnlyNewCollected,
       toggleSearchPanel,

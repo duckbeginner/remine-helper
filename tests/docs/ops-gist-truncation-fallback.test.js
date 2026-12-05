@@ -4,9 +4,14 @@ import { fileURLToPath } from 'node:url';
 import { TestRunner, assert } from '../test-helper.js';
 import {
   extractGistFileContent,
-  preserveDeletedLinkedScheduleIds,
-  normalizeLinkedScheduleIds
+  preserveDeletedLinkedScheduleIds
 } from '../../docs/shared/schedule-core.js';
+import {
+  createEmptyOverridesV2,
+  normalizeOverridesV2,
+  toggleClusterDeleteInDraft,
+  mergeOverrides3Way
+} from '../../docs/shared/ops-state.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -158,20 +163,8 @@ export async function run() {
     );
   });
 
-  runner.test('preserveDeletedLinkedScheduleIds & parseOverridesV2IntoMemory: 비표준 키 차단 및 오프라인 deletedLinks 보존 검증', () => {
-    const parseMatch = opsCode.match(/function parseOverridesV2IntoMemory\(overridesJson\)[\s\S]*?^    \}/m);
-    assert(parseMatch, 'parseOverridesV2IntoMemory 추출 가능해야 합니다.');
-
-    const parseOverridesFn = new Function('normalizeLinkedScheduleIds', `
-      let currentFilterRules = {};
-      function getScheduleKey() { return ''; }
-      function resolveModifiedChain(m) { return m || {}; }
-      function isValidScheduleItem(i) { return Boolean(i && i.id); }
-      ${parseMatch[0]}
-      return parseOverridesV2IntoMemory;
-    `)(normalizeLinkedScheduleIds);
-
-    const parsed = parseOverridesFn({
+  runner.test('preserveDeletedLinkedScheduleIds & normalizeOverridesV2: 비표준 키 차단 및 오프라인 linkedScheduleIds 보존 검증', () => {
+    const normalized = normalizeOverridesV2({
       version: '2.0.0',
       sourceOverrides: {
         mnet_6a48cd9b2abffc033aa33c90: {
@@ -181,10 +174,10 @@ export async function run() {
       }
     });
 
-    const savedDeletedLinks = parsed.deletedLinks['mnet_6a48cd9b2abffc033aa33c90'] || [];
+    const savedDeletedLinks = normalized.sourceOverrides.mnet_6a48cd9b2abffc033aa33c90?.linkedScheduleIds || [];
     assert(
       savedDeletedLinks.length === 1 && savedDeletedLinks[0] === 'blip_1104762',
-      '오프라인 대비 deletedLinks에는 비표준 키(mod_*, 가상키)와 자기참조 ID가 제거된 Canonical ID만 남아야 합니다.'
+      'normalizeOverridesV2는 비표준 키(mod_*, 가상키)와 자기참조 ID를 제거하고 Canonical ID만 남겨야 합니다.'
     );
 
     const sourceOverrides = {
@@ -203,12 +196,32 @@ export async function run() {
     );
   });
 
-  runner.test('onSaveToGistClick: mergedDeleted 순회 시 custom_ 접두사 Dual-SSOT 유입 차단 검증', () => {
-    const saveMatch = opsCode.match(/async function onSaveToGistClick\([\s\S]*?^    \}/m);
-    assert(saveMatch, 'onSaveToGistClick 함수가 존재해야 합니다.');
+  runner.test('mergeOverrides3Way: custom_ 접두사 삭제 시 customSchedules 단일 SSOT 격리 검증', () => {
     assert(
-      saveMatch[0].includes("if (dKey.startsWith('custom_')) return;"),
-      'mergedDeleted 순회 시 custom_ 일정은 customSchedules 단일 SSOT로 유지하고 sourceOverrides 유입을 차단해야 합니다.'
+      opsCode.includes("from './shared/ops-state.js'") && opsCode.includes('mergeOverrides3Way('),
+      'ops.js는 ./shared/ops-state.js의 mergeOverrides3Way를 사용해야 합니다.'
+    );
+
+    const customItem = {
+      id: 'custom_260501_abc123',
+      title: '수동 등록 일정',
+      startTime: '2026-05-01T10:00:00+09:00',
+      _isCustom: true
+    };
+    const base = createEmptyOverridesV2();
+    base.customSchedules[customItem.id] = { ...customItem };
+    const draft = toggleClusterDeleteInDraft([], base, customItem.id, [customItem]);
+    const { mergedOverrides } = mergeOverrides3Way(base, draft, null, [customItem]);
+
+    assert.strictEqual(
+      mergedOverrides.customSchedules[customItem.id]?.isDeleted,
+      true,
+      'custom_ 일정 삭제는 customSchedules[id].isDeleted=true로 반영되어야 합니다.'
+    );
+    assert.strictEqual(
+      mergedOverrides.sourceOverrides[customItem.id],
+      undefined,
+      'custom_ 일정은 sourceOverrides에 중복 등록되어서는 안 됩니다.'
     );
   });
 

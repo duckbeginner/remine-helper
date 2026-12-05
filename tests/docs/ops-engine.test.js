@@ -6,12 +6,20 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { TestRunner, assert } from '../test-helper.js';
 import { computePureDiff } from '../../docs/shared/schedule-core.js';
+import {
+  createEmptyOverridesV2,
+  isValidScheduleItem,
+  normalizeOverridesV2,
+  deriveSchedules,
+  mergeOverrides3Way
+} from '../../docs/shared/ops-state.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '../..');
 const OPS_HTML_PATH = path.join(ROOT_DIR, 'docs/ops-m7k2x9.html');
 const OPS_JS_PATH = path.join(ROOT_DIR, 'docs/ops.js');
+const OPS_STATE_JS_PATH = path.join(ROOT_DIR, 'docs/shared/ops-state.js');
 
 export async function run() {
   const runner = new TestRunner('Docs - Ops Portal Core Data & Lifecycle Engine');
@@ -21,54 +29,64 @@ export async function run() {
     fs.readFileSync(OPS_HTML_PATH, 'utf8'),
     fs.readFileSync(OPS_JS_PATH, 'utf8')
   ].join('\n');
+  const opsStateCode = fs.readFileSync(OPS_STATE_JS_PATH, 'utf8');
 
   // ─────────────────────────────────────────────────────────────
   // 1. 스키마 유효성 검증 & 유령 일정 차단 (Pipeline Integrity)
   // ─────────────────────────────────────────────────────────────
   runner.test('Schema Validation: isValidScheduleItem 필수 스키마 검증기 구현 확인', () => {
-    assert(opsHtml.includes('function isValidScheduleItem('), 'isValidScheduleItem 함수 선언이 있어야 합니다.');
-    assert(opsHtml.includes('item.id') && opsHtml.includes('item.title') && opsHtml.includes('item.startTime'),
-      'id, title, startTime 필수 검증 로직이 포함되어야 합니다.');
+    assert(opsStateCode.includes('export function isValidScheduleItem('), 'ops-state.js에 isValidScheduleItem 함수가 선언되어야 합니다.');
+    assert.strictEqual(isValidScheduleItem({ id: 'blip_1', title: '정상', startTime: '2026-05-01T10:00:00+09:00' }), true);
+    assert.strictEqual(isValidScheduleItem({ id: 'blip_1', title: '', startTime: '2026-05-01T10:00:00+09:00' }), false);
+    assert.strictEqual(isValidScheduleItem({ id: 'blip_1', title: '제목', startTime: 'not-a-date' }), false);
   });
 
-  runner.test('Ghost Schedule Prevention: 섹션 4-1 고아 복원 시 불완전 껍데기 조각 차단 가드 확인', () => {
-    assert(
-      opsHtml.includes('isValidScheduleItem(v)') || opsHtml.includes('isValidScheduleItem(resItem)'),
-      'sourceOverrides 복원 루프 내에 isValidScheduleItem 가드가 있어야 합니다.'
-    );
+  runner.test('Ghost Schedule Prevention: sourceOverrides 고아/껍데기 조각 차단 및 deriveSchedules 무결성', () => {
+    assert(opsStateCode.includes('isValidScheduleItem'), 'ops-state.js에 isValidScheduleItem 가드가 있어야 합니다.');
+    const orphanOnlyOv = normalizeOverridesV2({
+      version: '2.0.0',
+      sourceOverrides: {
+        mnet_orphan: { title: '마스터에 없는 고아' }
+      }
+    });
+    const derived = deriveSchedules([], orphanOnlyOv);
+    assert.strictEqual(derived.length, 0, '마스터에 존재하지 않는 sourceOverrides 고아 조각은 유령 일정으로 생성되어서는 안 됩니다.');
   });
 
-  runner.test('ID & Source Immutability: loadSchedules 병합 시 origId/origSource 영구 보존 확인', () => {
-    assert(opsHtml.includes('origId'), 'origId 보존 변수가 존재해야 합니다.');
-    assert(opsHtml.includes('origSource'), 'origSource 보존 변수가 존재해야 합니다.');
-    assert(opsHtml.includes('itemCopy.id = origId') || opsHtml.includes('safeMod.id = origId'),
-      'itemCopy.id가 origId로 보존되어야 합니다.');
+  runner.test('ID & Source Immutability: deriveSchedules 병합 시 origId/origSource 영구 보존 확인', () => {
+    assert(opsStateCode.includes('_originKey'), 'ops-state.js에서 _originKey가 보존되어야 합니다.');
+    const master = [{ id: 'mnet_orig1', source: 'mnet', title: '원본', startTime: '2026-05-01T10:00:00+09:00' }];
+    const ov = createEmptyOverridesV2();
+    ov.sourceOverrides.mnet_orig1 = { id: 'blip_hijack', source: 'blip', title: '수정' };
+    const derived = deriveSchedules(master, ov);
+    assert.strictEqual(derived[0].id, 'mnet_orig1', '오버라이드 적용 후에도 마스터 id가 불변 보존되어야 합니다.');
+    assert.strictEqual(derived[0].source, 'mnet', '오버라이드 적용 후에도 마스터 source가 불변 보존되어야 합니다.');
   });
 
-  runner.test('ID Mismatch Defense: findMatchingOverride에서 타 출처 오버라이드 매칭 차단', () => {
-    assert(
-      opsHtml.includes('isIdMismatch') || opsHtml.includes('mod.id !== item.id') || opsHtml.includes('mVal.id !== item.id') || opsHtml.includes('item.id && mod.id'),
-      'findMatchingOverride에 ID 불일치 방어 가드가 존재해야 합니다.'
-    );
+  runner.test('ID Mismatch Defense: 타 출처 오버라이드 매칭 차단', () => {
+    const master = [{ id: 'mnet_1', source: 'mnet', title: '원본', startTime: '2026-05-01T10:00:00+09:00' }];
+    const ov = createEmptyOverridesV2();
+    ov.sourceOverrides.blip_999 = { title: '타 출처 수정' };
+    const derived = deriveSchedules(master, ov);
+    assert.strictEqual(derived[0].title, '원본', 'ID가 다른 오버라이드는 매칭되어서는 안 됩니다.');
   });
 
   // ─────────────────────────────────────────────────────────────
   // 2. 일정 라이프사이클 & 3-Way 병합 (Lifecycle & Post-Save Sync)
   // ─────────────────────────────────────────────────────────────
-  runner.test('Post-Save Sync: Gist 저장 후 confirmedOverrides 파싱 시 v2.0 필드 동기화 (S-1, S-2)', () => {
+  runner.test('Post-Save Sync: Gist 저장 후 confirmedOverrides 파싱 시 v2.0 단일 상태 동기화 (S-1, S-2)', () => {
     const saveFuncSection = opsHtml.slice(opsHtml.indexOf('async function onSaveToGistClick'));
-    const postSaveSection = saveFuncSection.slice(saveFuncSection.indexOf('parseOverridesV2IntoMemory(confirmedOverrides)'));
-
-    assert(!postSaveSection.includes('appliedOverrides.deleted = new Set(Array.isArray(confirmedOverrides.deleted) ? confirmedOverrides.deleted : []);'),
-      'confirmedOverrides.deleted 레거시 파싱이 제거되어야 합니다.');
-    assert(postSaveSection.includes('parseOverridesV2IntoMemory(confirmedOverrides)'),
-      '저장 후 v2.0 파서(parseOverridesV2IntoMemory)를 통해 appliedOverrides에 동기화해야 합니다.');
+    assert(
+      saveFuncSection.includes('normalizeOverridesV2(confirmedOverrides, DEFAULT_FILTER_RULES)') &&
+      saveFuncSection.includes('cloneOverridesV2(baseOverrides)'),
+      '저장 후 normalizeOverridesV2를 통해 baseOverrides와 draftOverrides를 동기화해야 합니다.'
+    );
   });
 
   runner.test('Truncated Gist Response: savedFile.content 부재 시 raw_url 및 payload fallback 처리 검증', () => {
     const saveFuncSection = opsHtml.slice(opsHtml.indexOf('async function onSaveToGistClick'));
     assert(saveFuncSection.includes('extractGistFileContent') || saveFuncSection.includes('savedFile.raw_url'), 'extractGistFileContent 또는 savedFile.raw_url 폴백 조회가 포함되어야 합니다.');
-    assert(saveFuncSection.includes("payload.files['schedule-overrides.json'].content"),
+    assert(saveFuncSection.includes('nextPayloadBody') || saveFuncSection.includes("payload.files['schedule-overrides.json'].content"),
       'GitHub API truncated 시 전송 성공 확정된 payload 폴백이 포함되어야 합니다.');
   });
 
@@ -85,14 +103,18 @@ export async function run() {
       'computePureDiff 내에 linkedScheduleIds 보존 비교 로직이 반드시 동작해야 합니다.');
   });
 
-  runner.test('Custom Schedules: customSchedules 병합 시 c.id 최우선 식별키 사용 (C-3, D-2)', () => {
-    const saveFuncSection = opsHtml.slice(opsHtml.indexOf('async function onSaveToGistClick'));
-    const payloadSection = saveFuncSection.slice(0, saveFuncSection.indexOf("method: 'PATCH'"));
-
-    assert(payloadSection.includes('c.id ||') || payloadSection.includes('c.id ?'),
-      'custom 일정 병합 시 c.id가 최우선 키로 고려되어야 합니다.');
-    assert(payloadSection.includes('mergedDeleted.has(c.id)') || payloadSection.includes('c.id && mergedDeleted.has(c.id)'),
-      'c.id가 mergedDeleted에 포함되어 있는지 검사해야 합니다.');
+  runner.test('Custom Schedules: customSchedules 병합 시 c.id 최우선 식별키 사용 및 삭제 보존 (C-3, D-2)', () => {
+    const base = createEmptyOverridesV2();
+    const draft = createEmptyOverridesV2();
+    draft.customSchedules.custom_260501_abc123 = {
+      id: 'custom_260501_abc123',
+      title: '삭제된 커스텀',
+      startTime: '2026-05-01T10:00:00+09:00',
+      isDeleted: true,
+      _isCustom: true
+    };
+    const { mergedOverrides } = mergeOverrides3Way(base, draft, null, []);
+    assert.strictEqual(mergedOverrides.customSchedules.custom_260501_abc123?.isDeleted, true);
   });
 
   runner.test('3-Way Merge: Gist 저장 전 원격 최신본 GET fetch 및 3-way 병합 로직 존재 (S-4)', () => {
@@ -101,8 +123,8 @@ export async function run() {
     assert(patchCallIndex > 0, 'Gist PATCH 호출이 존재해야 합니다.');
 
     const prePatchSection = saveFuncSection.slice(0, patchCallIndex);
-    const hasPreFetch = prePatchSection.includes('remoteOverrides') || prePatchSection.includes('latestGist') || prePatchSection.includes('remoteGist');
-    assert(hasPreFetch, '저장 전 원격 최신 Gist를 조회하여 3-way 병합을 수행해야 합니다.');
+    const hasPreFetch = prePatchSection.includes('remoteOverrides') && prePatchSection.includes('mergeOverrides3Way(');
+    assert(hasPreFetch, '저장 전 원격 최신 Gist를 조회하여 mergeOverrides3Way를 수행해야 합니다.');
   });
 
   runner.test('3-Way Conflict Rollback: 충돌 시 취소(!keepLocal) 선택 시 저장 즉시 중단 및 원격 최신본 롤백 검증', () => {
@@ -111,7 +133,7 @@ export async function run() {
     assert(keepLocalIndex > 0, '!keepLocal 분기 블록이 존재해야 합니다.');
 
     const conflictBlock = saveFuncSection.slice(keepLocalIndex, keepLocalIndex + 700);
-    assert(conflictBlock.includes('loadSchedules'), '취소 시 원격 최신본을 다시 불러오기 위해 loadSchedules가 호출되어야 합니다.');
+    assert(conflictBlock.includes('syncDerivedSchedules'), '취소 시 원격 최신본으로 파생 일정을 재동기화해야 합니다.');
     assert(conflictBlock.includes('return;'), '취소 시 Gist 저장을 중단하기 위해 return이 포함되어야 합니다.');
     assert(conflictBlock.includes('commitBtn') || conflictBlock.includes('저장 적용'), '취소 시 저장 버튼 상태가 원복되어야 합니다.');
   });
@@ -119,21 +141,17 @@ export async function run() {
   runner.test('Refresh Staging Reset: 상단 새로고침(btnRefresh) 시 대기 중인 수정본 취소/초기화 연동 검증', () => {
     const refreshSection = opsHtml.slice(opsHtml.indexOf("document.getElementById('btnRefresh')"));
     assert(
-      refreshSection.includes('pendingOverrides') || opsHtml.includes('btnRefresh'),
+      refreshSection.includes('draftOverrides') || opsHtml.includes('btnRefresh'),
       '새로고침 시 대기 중인 수정본 처리 또는 loadSchedules 이벤트가 연결되어야 합니다.'
     );
   });
 
-  runner.test('Base Snapshot & 3-Way Conflict: baseOverridesSnapshot 기준 비교 및 오탐 방지 검증', () => {
-    assert(opsHtml.includes('baseOverridesSnapshot'), 'baseOverridesSnapshot 변수가 선언되어야 합니다.');
+  runner.test('Base Snapshot & 3-Way Conflict: baseOverrides 기준 비교 및 오탐 방지 검증', () => {
+    assert(opsHtml.includes('let baseOverrides ='), 'baseOverrides 변수가 선언되어야 합니다.');
     const saveFuncSection = opsHtml.slice(opsHtml.indexOf('async function onSaveToGistClick'));
     assert(
-      saveFuncSection.includes('baseOverridesSnapshot') || saveFuncSection.includes('baseVal'),
-      '3-Way 충돌 검사 시 baseOverridesSnapshot 또는 baseVal과 비교해야 합니다.'
-    );
-    assert(
-      saveFuncSection.includes('isRemoteChanged') || (saveFuncSection.includes('remoteVal') && saveFuncSection.includes('baseVal')),
-      '원격의 변경 여부를 baseVal과 비교하여 판별해야 합니다.'
+      saveFuncSection.includes('baseOverrides') && saveFuncSection.includes('mergeOverrides3Way'),
+      '3-Way 충돌 검사 시 baseOverrides와 mergeOverrides3Way를 사용해야 합니다.'
     );
   });
 
@@ -214,14 +232,14 @@ export async function run() {
   // ─────────────────────────────────────────────────────────────
   // 5. Base Snapshot 수명주기 및 오버라이드 영구 보존 시뮬레이션
   // ─────────────────────────────────────────────────────────────
-  runner.test('Base Snapshot Lifecycle: loadSchedules 및 onSaveToGistClick에서 updateBaseOverridesSnapshot 호출 확인', () => {
+  runner.test('Base Snapshot Lifecycle: loadSchedules 및 onSaveToGistClick에서 baseOverrides/draftOverrides 동기화 확인', () => {
     const loadFuncSection = opsHtml.slice(opsHtml.indexOf('async function loadSchedules('), opsHtml.indexOf('async function onSaveToGistClick'));
-    assert(loadFuncSection.includes('updateBaseOverridesSnapshot'),
-      'loadSchedules 완료 시점에 updateBaseOverridesSnapshot이 호출되어 기준 스냅샷을 갱신해야 합니다.');
+    assert(loadFuncSection.includes('baseOverrides = normalizeOverridesV2') && loadFuncSection.includes('draftOverrides = cloneOverridesV2(baseOverrides)'),
+      'loadSchedules 완료 시점에 baseOverrides 및 draftOverrides를 갱신해야 합니다.');
 
     const saveFuncSection = opsHtml.slice(opsHtml.indexOf('async function onSaveToGistClick'));
-    assert(saveFuncSection.includes('updateBaseOverridesSnapshot'),
-      'Gist 저장 완료 시점에 updateBaseOverridesSnapshot이 호출되어 기준 스냅샷을 최신본으로 갱신해야 합니다.');
+    assert(saveFuncSection.includes('baseOverrides = normalizeOverridesV2') && saveFuncSection.includes('draftOverrides = cloneOverridesV2(baseOverrides)'),
+      'Gist 저장 완료 시점에 baseOverrides 및 draftOverrides를 최신본으로 갱신해야 합니다.');
   });
 
   runner.test('Simulation: sourceOverrides 영구 보존 및 블립 원본 덮어쓰기 방지 파이프라인 시뮬레이션', () => {
@@ -267,15 +285,15 @@ export async function run() {
   // ─────────────────────────────────────────────────────────────
   // 6. 마스터 원본(SSOT) vs allSchedules 1:1 대조 diff 추출 및 linkedScheduleIds 무손실 보존
   // ─────────────────────────────────────────────────────────────
-  runner.test('SSOT 1:1 Diff Engine: onSaveToGistClick에서 파편이 아닌 allSchedules 실체와 rawBaseSchedules 1:1 대조 확인', () => {
+  runner.test('SSOT 1:1 Diff Engine: onSaveToGistClick 및 ops-state.js에서 allSchedules와 마스터 1:1 대조 확인', () => {
     const saveFuncSection = opsHtml.slice(opsHtml.indexOf('async function onSaveToGistClick'));
     const patchCallIndex = saveFuncSection.indexOf("method: 'PATCH'");
     const diffSection = saveFuncSection.slice(0, patchCallIndex);
 
-    assert(diffSection.includes('allSchedules.find') || diffSection.includes('allList.find'),
-      'onSaveToGistClick 내에서 allSchedules 실체를 직접 조회해야 합니다.');
-    assert(diffSection.includes('computePureDiff(baseItem, currentItem)') || diffSection.includes('computePureDiff(baseItem, targetItem)'),
-      'computePureDiff 호출 시 불완전한 파편이 아닌 allSchedules의 currentItem 실체를 마스터와 직접 대조해야 합니다.');
+    assert(diffSection.includes('mergeOverrides3Way(') && diffSection.includes('allSchedules'),
+      'onSaveToGistClick 내에서 mergeOverrides3Way에 allSchedules 실체를 전달해야 합니다.');
+    assert(opsStateCode.includes('computePureDiff(baseMaster, entity)'),
+      'ops-state.js에서 불변 마스터(baseMaster)와 entity를 computePureDiff로 1:1 대조해야 합니다.');
   });
 
   runner.test('SSOT 1:1 Diff Simulation: 제목만 수정하거나 링크만 수정해도 linkedScheduleIds와 수정 필드가 온전히 diff로 보존되는지 검증', () => {

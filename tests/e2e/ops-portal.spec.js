@@ -230,5 +230,133 @@ test.describe('Ops Portal - Comprehensive E2E Test Suite', () => {
     await expect(modeIcon).toHaveText('⚡');
   });
 
+  // 7. Phase 4: 멀티데이 배지 및 이전 달부터 진행 중 그룹 렌더링 검증
+  test('Phase 4 Multi-Day: 크로스 먼스 진행 중 그룹 및 멀티데이 배지 렌더링 확인', async ({ page }) => {
+    await page.evaluate(() => {
+      const items = [
+        {
+          id: 'mnet_multiday_cross',
+          title: '서울 팝업스토어',
+          startTime: '2026-07-29T10:00:00+09:00',
+          endTime: '2026-08-03T18:00:00+09:00',
+          typeText: '기타',
+          location: '성수동',
+          source: 'mnet'
+        },
+        {
+          id: 'blip_multiday_same',
+          title: '여름 팬미팅 위크',
+          startTime: '2026-08-12T10:00:00+09:00',
+          endTime: '2026-08-14T20:00:00+09:00',
+          typeText: '행사',
+          location: '올림픽공원',
+          source: 'blip'
+        }
+      ];
+      window.rawBaseSchedules = items.map(i => ({ ...i }));
+      window.allSchedules = items;
+      window.currentViewDate = new Date(2026, 7, 1);
+      window.renderSchedules();
+    });
+
+    const ongoingHeader = page.locator('.ongoing-group-header');
+    await expect(ongoingHeader).toBeVisible();
+    await expect(ongoingHeader).toContainText('이전 달부터 진행 중');
+
+    const badges = page.locator('.badge-multiday');
+    await expect(badges.nth(0)).toContainText('07.29 ~ 08.03');
+    await expect(badges.nth(1)).toContainText('08.12 ~ 08.14');
+
+    await page.screenshot({
+      path: '/Users/luinhon/.gemini/antigravity/brain/f8e88ef5-6505-433b-973c-88ae72efafd9/ops_phase4_multiday_list.png',
+      fullPage: false
+    });
+  });
+
+  // 8. Phase 4: 편집 모달 종료 날짜/시간 입력, 역전 가드, 프리뷰 및 저장 검증
+  test('Phase 4 Modal EndTime: 역전 가드 차단 및 유효 종료 일시 저장/프리뷰 반영', async ({ page }) => {
+    await page.evaluate(() => {
+      const items = [
+        {
+          id: 'mnet_edit_target',
+          title: '신규 음악방송 일정',
+          startTime: '2026-08-15T17:00:00+09:00',
+          typeText: '방송',
+          channel: 'MBC',
+          source: 'mnet'
+        }
+      ];
+      window.rawBaseSchedules = items.map(i => ({ ...i }));
+      window.allSchedules = items;
+      window.currentViewDate = new Date(2026, 7, 1);
+      window.renderSchedules();
+      window.openEditModalByKey('mnet_edit_target');
+    });
+
+    const editModal = page.locator('#editModalOverlay');
+    await expect(editModal).toHaveClass(/active/);
+
+    // 역전 입력 시 토스트 경고 및 저장 차단 확인
+    await page.fill('#formEndDate', '2026-08-14');
+    await page.fill('#formEndTime', '10:00');
+    await page.click('#scheduleEditForm button[type="submit"]');
+    await expect(page.locator('#opsToastContainer')).toContainText('종료 일시는 시작 일시보다 빠를 수 없습니다.');
+    await expect(editModal).toHaveClass(/active/);
+
+    // 유효 종료 일시 입력 후 라이브 프리뷰 기간 반영 확인
+    await page.fill('#formEndDate', '2026-08-17');
+    await page.fill('#formEndTime', '20:00');
+    await page.dispatchEvent('#formEndTime', 'input');
+
+    const livePreview = page.locator('#formLivePreviewCard');
+    await expect(livePreview).toContainText('08/15~08/17');
+
+    await page.screenshot({
+      path: '/Users/luinhon/.gemini/antigravity/brain/f8e88ef5-6505-433b-973c-88ae72efafd9/ops_phase4_edit_modal_endtime.png',
+      fullPage: false
+    });
+
+    await page.click('#scheduleEditForm button[type="submit"]');
+    await expect(editModal).not.toHaveClass(/active/);
+
+    const stagingBar = page.locator('#stagingBar');
+    await expect(stagingBar).toBeVisible();
+    await expect(page.locator('#scheduleListContainer .badge-multiday')).toContainText('08.15 ~ 08.17');
+  });
+
+  // 9. Phase 4: 클러스터 숨김(Cluster Hide) 동기화 검증
+  test('Phase 4 Cluster Hide: 상호 연결 클러스터 일괄 숨김 및 스테이징 반영', async ({ page }) => {
+    const result = await page.evaluate(() => {
+      const items = [
+        {
+          id: 'mnet_cluster_a',
+          title: '연결 일정 A',
+          startTime: '2026-08-20T18:00:00+09:00',
+          source: 'mnet',
+          linkedScheduleIds: ['blip_cluster_b']
+        },
+        {
+          id: 'blip_cluster_b',
+          title: '연결 일정 B',
+          startTime: '2026-08-20T18:00:00+09:00',
+          source: 'blip',
+          linkedScheduleIds: ['mnet_cluster_a']
+        }
+      ];
+      window.rawBaseSchedules = items.map(i => ({ ...i }));
+      window.allSchedules = items;
+      window.currentViewDate = new Date(2026, 7, 1);
+      window.renderSchedules();
+      window.toggleDeleteItem('mnet_cluster_a');
+      return window.allSchedules.map(s => ({ id: s.id, isDeleted: Boolean(s._isDeleted) }));
+    });
+
+    expect(result).toEqual([
+      { id: 'mnet_cluster_a', isDeleted: true },
+      { id: 'blip_cluster_b', isDeleted: true }
+    ]);
+    await expect(page.locator('#stagingCountBadge')).toContainText('2건');
+  });
+
 });
 
