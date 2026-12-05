@@ -7,7 +7,8 @@ import {
   slimScheduleItem,
   getMonthsToFetch,
   extractYouTubeVideoId,
-  generateScheduleId
+  generateScheduleId,
+  areSchedulesDuplicate
 } from '../../scripts/data-hub/collectors/schedule.js';
 
 export async function run() {
@@ -221,6 +222,124 @@ export async function run() {
     const solo = merged[0];
     assert.strictEqual(solo.endTime, undefined, '1건 클러스터에서도 역전된 endTime은 제거되어야 함');
     assert.deepStrictEqual(solo.linkedScheduleIds, ['mnet_ext_02'], '자기 자신 ID만 제거되고 외부 유효 링크는 보존되어야 함');
+  });
+
+  // ─────────────────────────────────────────────────────────────
+  // 9. 교차 날짜 동일 미디어 비병합 & 동일 날짜 동일 출처 SNS 공지 분기 회귀 검증
+  // ─────────────────────────────────────────────────────────────
+  runner.test('mergeSchedulesV2: 서로 다른 KST 날짜의 일정은 동일 미디어/트윗 링크를 공유해도 분리 유지', () => {
+    const rawItems = [
+      {
+        id: 'blip_1141361',
+        title: '〈NOTES : BLOOMING〉 DAY1',
+        startTime: '2027-02-19T00:00:00+09:00',
+        url: 'https://x.com/CoupangPlay/status/2120311020577239430',
+        source: 'blip'
+      },
+      {
+        id: 'blip_1141362',
+        title: '〈NOTES : BLOOMING〉 DAY2',
+        startTime: '2027-02-20T00:00:00+09:00',
+        url: 'https://x.com/CoupangPlay/status/2120311020577239430',
+        source: 'blip'
+      },
+      {
+        id: 'blip_1141363',
+        title: '〈NOTES : BLOOMING〉 DAY3',
+        startTime: '2027-02-21T00:00:00+09:00',
+        url: 'https://x.com/CoupangPlay/status/2120311020577239430',
+        source: 'blip'
+      },
+      {
+        id: 'mnet_rec_01',
+        title: '배성재의 텐 (녹음방송)',
+        startTime: '2025-06-27T19:00:00+09:00',
+        url: 'https://www.youtube.com/watch?v=sameVid123',
+        source: 'mnet'
+      },
+      {
+        id: 'blip_air_02',
+        title: '배성재의 텐 (방송일)',
+        startTime: '2025-07-06T22:00:00+09:00',
+        url: 'https://www.youtube.com/watch?v=sameVid123',
+        source: 'blip'
+      }
+    ];
+
+    const merged = mergeSchedulesV2(rawItems, {});
+    assert.strictEqual(merged.length, 5, '서로 다른 날짜의 콘서트 DAY1~3 및 녹음/방송일은 각각 분리되어야 함');
+    const day1 = merged.find(x => x.id === 'blip_1141361');
+    assert(!day1.linkedScheduleIds || day1.linkedScheduleIds.length === 0, '교차 날짜 자동 linkedScheduleIds가 생성되지 않아야 함');
+  });
+
+  runner.test('areSchedulesDuplicate & mergeSchedulesV2: 동일 날짜·동일 출처 SNS 공지 링크(x:/ig:)는 제목 유사 시에만 합성', () => {
+    const cover = {
+      id: 'blip_838579',
+      title: '<Dearest> Digital Cover',
+      startTime: '2025-06-13T12:00:00+09:00',
+      url: 'https://x.com/RESCENEofficial/status/1933147273451766268',
+      source: 'blip'
+    };
+    const tracklist = {
+      id: 'blip_838599',
+      title: '<Dearest> Tracklist',
+      startTime: '2025-06-13T18:00:00+09:00',
+      url: 'https://x.com/RESCENEofficial/status/1933147273451766268',
+      source: 'blip'
+    };
+    assert.strictEqual(areSchedulesDuplicate(cover, tracklist), false, '동일 출처 공지 트윗 공유 + 다른 제목은 중복이 아님');
+
+    const showChamp1 = {
+      id: 'blip_1103299',
+      title: '<SHOW CHAMPION>',
+      startTime: '2026-07-15T17:00:00+09:00',
+      url: 'https://x.com/showchampion1/status/2076916026370121803',
+      source: 'blip'
+    };
+    const showChamp2 = {
+      id: 'blip_1103295',
+      title: '스페셜 MC <SHOW CHAMPION>',
+      startTime: '2026-07-15T17:00:00+09:00',
+      url: 'https://x.com/showchampion1/status/2076916026370121803',
+      source: 'blip'
+    };
+    assert.strictEqual(areSchedulesDuplicate(showChamp1, showChamp2), true, '동일 출처 + 포함 관계 제목은 중복으로 합성됨');
+
+    const merged = mergeSchedulesV2([cover, tracklist, showChamp1, showChamp2], {});
+    assert.strictEqual(merged.length, 3, 'Digital Cover, Tracklist는 분리(2건)되고 SHOW CHAMPION 2건은 합성(1건)되어야 함');
+  });
+
+  runner.test('mergeSchedulesV2 (review 모드): 교차 날짜 동일 트윗 링크로 미승인 일정이 연쇄 승인되지 않아야 함', () => {
+    const rawItems = [
+      {
+        id: 'blip_1141361',
+        title: '〈NOTES : BLOOMING〉 DAY1',
+        startTime: '2027-02-19T00:00:00+09:00',
+        url: 'https://x.com/CoupangPlay/status/2120311020577239430',
+        source: 'blip'
+      },
+      {
+        id: 'blip_1141362',
+        title: '〈NOTES : BLOOMING〉 DAY2',
+        startTime: '2027-02-20T00:00:00+09:00',
+        url: 'https://x.com/CoupangPlay/status/2120311020577239430',
+        source: 'blip'
+      },
+      {
+        id: 'blip_1141363',
+        title: '〈NOTES : BLOOMING〉 DAY3',
+        startTime: '2027-02-21T00:00:00+09:00',
+        url: 'https://x.com/CoupangPlay/status/2120311020577239430',
+        source: 'blip'
+      }
+    ];
+
+    const merged = mergeSchedulesV2(rawItems, {
+      version: '2.0.0',
+      pipelineConfig: { mode: 'review', approvedScheduleIds: ['blip_1141361'] }
+    });
+    assert.strictEqual(merged.length, 1, 'review 모드에서 승인된 DAY1만 배포되고 다른 날짜 DAY2/DAY3는 연쇄 승인되지 않아야 함');
+    assert.strictEqual(merged[0].id, 'blip_1141361');
   });
 
   return runner.summary();

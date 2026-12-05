@@ -908,12 +908,17 @@ function normalizeTitle(title) {
   return clean.replace(/\s+/g, '');
 }
 
-// 스케줄 중복 판별
+// 스케줄 중복 판별 (같은 KST 날짜 그룹 내부에서 호출)
 export function areSchedulesDuplicate(item1, item2) {
   const mediaId1 = extractMediaIdentifier(item1);
   const mediaId2 = extractMediaIdentifier(item2);
   if (mediaId1 && mediaId2) {
-    return mediaId1 === mediaId2;
+    if (mediaId1 !== mediaId2) return false;
+    const isSameSource = Boolean(item1.source && item2.source && item1.source === item2.source);
+    const isSnsNoticeMedia = mediaId1.startsWith('x:') || mediaId1.startsWith('ig:');
+    if (!isSameSource || !isSnsNoticeMedia) {
+      return true;
+    }
   }
 
   const t1 = item1.title || "";
@@ -1338,6 +1343,14 @@ export function mergeSchedulesV2(rawItems, overridesV2) {
   let modCount = 0;
   let filterCount = 0;
 
+  const getKSTDateString = (dateStr) => {
+    if (!dateStr) return '';
+    const d = parseSafeDate(dateStr);
+    if (isNaN(d.getTime())) return '';
+    const kst = new Date(d.getTime() + 9 * 60 * 60 * 1000);
+    return `${kst.getUTCFullYear()}-${String(kst.getUTCMonth() + 1).padStart(2, '0')}-${String(kst.getUTCDate()).padStart(2, '0')}`;
+  };
+
   // (C-1) 승인된 일정과 연결된 서브 일정 연쇄 승인 (Cluster Awareness)
   const effectiveApprovedSet = new Set(approvedSet);
   if (approvedSet.size > 0) {
@@ -1359,18 +1372,22 @@ export function mergeSchedulesV2(rawItems, overridesV2) {
 
       const effectiveItem = ov ? { ...it, ...ov } : it;
       const mId = extractMediaIdentifier(effectiveItem);
-      if (mId) {
-        if (!mediaIdMap.has(mId)) mediaIdMap.set(mId, []);
-        mediaIdMap.get(mId).push(it.id);
+      const kstDate = getKSTDateString(effectiveItem.startTime);
+      if (mId && kstDate) {
+        const bucketKey = `${kstDate}|${mId}`;
+        if (!mediaIdMap.has(bucketKey)) mediaIdMap.set(bucketKey, []);
+        mediaIdMap.get(bucketKey).push({ id: it.id, item: effectiveItem });
       }
     });
 
-    mediaIdMap.forEach(ids => {
-      if (ids.length > 1) {
-        for (let i = 0; i < ids.length; i++) {
-          for (let j = i + 1; j < ids.length; j++) {
-            linkMap.get(ids[i]).add(ids[j]);
-            linkMap.get(ids[j]).add(ids[i]);
+    mediaIdMap.forEach(entries => {
+      if (entries.length > 1) {
+        for (let i = 0; i < entries.length; i++) {
+          for (let j = i + 1; j < entries.length; j++) {
+            if (areSchedulesDuplicate(entries[i].item, entries[j].item)) {
+              linkMap.get(entries[i].id).add(entries[j].id);
+              linkMap.get(entries[j].id).add(entries[i].id);
+            }
           }
         }
       }
@@ -1510,36 +1527,7 @@ export function mergeSchedulesV2(rawItems, overridesV2) {
     });
   });
 
-  // 1) 동일 미디어(YouTube, Instagram, X/Twitter 등) 공유 일정 자동 인접 엣지 추가
-  const mediaMap = new Map();
-  activeItems.forEach(item => {
-    const mId = extractMediaIdentifier(item);
-    if (mId) {
-      if (!mediaMap.has(mId)) mediaMap.set(mId, []);
-      mediaMap.get(mId).push(item.id);
-    }
-  });
-
-  mediaMap.forEach(ids => {
-    if (ids.length > 1) {
-      for (let i = 0; i < ids.length; i++) {
-        for (let j = i + 1; j < ids.length; j++) {
-          adj.get(ids[i]).add(ids[j]);
-          adj.get(ids[j]).add(ids[i]);
-        }
-      }
-    }
-  });
-
-  // 2) 동일 날짜(KST 기준) + 중복/유사 제목 일정 자동 인접 엣지 추가 (Mnet vs Blip 동일 일정 100% 자동 합성)
-  const getKSTDateString = (dateStr) => {
-    if (!dateStr) return '';
-    const d = parseSafeDate(dateStr);
-    if (isNaN(d.getTime())) return '';
-    const kst = new Date(d.getTime() + 9 * 60 * 60 * 1000);
-    return `${kst.getUTCFullYear()}-${String(kst.getUTCMonth() + 1).padStart(2, '0')}-${String(kst.getUTCDate()).padStart(2, '0')}`;
-  };
-
+  // 동일 날짜(KST 기준) + 중복/유사 제목/동일 미디어 일정 자동 인접 엣지 추가 (Mnet vs Blip 동일 일정 합성)
   const dateGroups = new Map();
   activeItems.forEach(item => {
     const kstDate = getKSTDateString(item.startTime);
