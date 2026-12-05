@@ -3,6 +3,56 @@ import { MEMBER_ID_MAP, MEMBER_NICKNAME_MAP, MEMBER_AVATAR_MAP } from '../../con
 import { renderOfficialYoutubeList, renderWoniYoutubeList, extractAllShortsVideos, renderShortsList } from './youtube.js';
 import { setupHorizontalScroller, setupHubIconReordering } from './tabs.js';
 import { renderScheduleList } from './calendar.js';
+import { buildYearScheduleUrls, mergeYearSchedules, getAdjacentUnloadedYear } from './schedule-store.js';
+import { parseSafeDate } from './utils.js';
+
+export { buildYearScheduleUrls, mergeYearSchedules, getAdjacentUnloadedYear };
+
+const MICRO_CACHE_KEY = '__remine_micro_cache__';
+
+export function getMicroCache() {
+  try {
+    const raw = localStorage.getItem(MICRO_CACHE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+export function getRelevantSchedulesForCache(schedules) {
+  if (!Array.isArray(schedules) || schedules.length === 0) return [];
+  const clean = schedules.filter(Boolean);
+  const now = Date.now();
+  const sorted = [...clean].sort((a, b) => {
+    const dA = parseSafeDate(a.startTime || a.date);
+    const dB = parseSafeDate(b.startTime || b.date);
+    return (dA ? dA.getTime() : 0) - (dB ? dB.getTime() : 0);
+  });
+  let nextIdx = sorted.findIndex(item => {
+    const d = parseSafeDate(item.startTime || item.date);
+    return d ? d.getTime() >= now : false;
+  });
+  if (nextIdx === -1) nextIdx = Math.max(0, sorted.length - 15);
+  const start = Math.max(0, nextIdx - 5);
+  const end = Math.min(sorted.length, start + 30);
+  return sorted.slice(start, end);
+}
+
+export function setMicroCache(data) {
+  try {
+    if (!data) return;
+    const micro = {
+      userSettings: data.userSettings,
+      latestVideos: (data.latestVideos || []).slice(0, 6),
+      officialPlaylistVideos: (data.officialPlaylistVideos || []).slice(0, 6),
+      woniVideos: (data.woniVideos || []).slice(0, 6),
+      blipSchedules: getRelevantSchedulesForCache(data.blipSchedules),
+      isLive: data.isLive,
+      channelOrder: data.channelOrder
+    };
+    localStorage.setItem(MICRO_CACHE_KEY, JSON.stringify(micro));
+  } catch (_e) { }
+}
 
 // 동적 서버 주도형 메타데이터 캐시 (오프라인/미수신 시 constants 기본값 사용)
 let dynamicMemberIdMap = { ...MEMBER_ID_MAP };
@@ -62,27 +112,25 @@ export function getMemberAvatarUrl(realName, fallbackImg) {
 }
 
 
-export const EXCLUDE_SCHEDULE_REGEX = /(직캠|풀캠|팬캠|페이스캠|입덕직캠|최애직캠|팔로우캠|안방1열|음중직캠|음중풀캠|음중팔로우캠|fan\W*cam|k\W*fancam|choreo|fancam|\bcam\b|투표|사전투표|실시간투표|\bvote\b|\bvoting\b|\bpoll\b|덕애드|스타패스|아이돌챔프|뮤빗|팬플러스|포도알|케이돌|엠넷플러스\s*투표)/i;
-
-export function filterAndDeduplicateSchedules(schedules) {
-  if (!Array.isArray(schedules) || schedules.length === 0) return [];
-  // 백엔드 Central Data Hub에서 직캠/쇼츠/투표 필터링 및 오버라이드 합성이 100% 완료된 완제품을 공급하므로,
-  // 클라이언트는 유효성 방어(null/undefined 배제) 및 동일 ID/날짜제목 중복 가드만 수행하여 537건 마스터 데이터를 온전히 보존합니다.
-  const seen = new Set();
-  const results = [];
-
-  for (const item of schedules) {
-    if (!item) continue;
-
-    // 중복 제거 가드 (동일 ID 또는 동일 시작일+제목)
-    const key = item.id || `${(item.startTime || '').slice(0, 10)}_${item.title}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-
-    results.push(item);
+export function requestScheduleYearLoad(year) {
+  const yr = Number(year);
+  if (!Number.isInteger(yr)) return Promise.resolve({ success: false });
+  if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
+    return Promise.resolve({ success: false });
   }
-
-  return results;
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage({ action: 'ENSURE_SCHEDULE_YEAR', year: yr }, (response) => {
+        if (chrome.runtime.lastError) {
+          resolve({ success: false, error: chrome.runtime.lastError.message });
+          return;
+        }
+        resolve(response || { success: true });
+      });
+    } catch (err) {
+      resolve({ success: false, error: String(err) });
+    }
+  });
 }
 
 export function initAppStorageData({
@@ -170,20 +218,27 @@ export function initAppStorageData({
     // 4. 스케줄 리스트 렌더링 (대상이 존재하거나 콜백이 요청되었을 때만 처리하여 불필요한 초기 지연 제거)
     const schedEl = typeof scheduleListId === 'string' ? document.getElementById(scheduleListId) : scheduleListId;
     const tabSchedEl = document.getElementById('tabScheduleList');
+    const rawSchedules = (Array.isArray(result.blipSchedules) && result.blipSchedules.length > 0)
+      ? result.blipSchedules
+      : (Array.isArray(result.activeSchedules) ? result.activeSchedules : null);
 
-    if ((schedEl || tabSchedEl || typeof onSchedulesLoaded === 'function') && result.blipSchedules) {
-      const cleanSchedules = filterAndDeduplicateSchedules(result.blipSchedules);
+    if ((schedEl || tabSchedEl || typeof onSchedulesLoaded === 'function') && rawSchedules) {
+      const cleanSchedules = rawSchedules.filter(Boolean);
+      const availableYears = Array.isArray(result.availableScheduleYears) ? result.availableScheduleYears : [];
+      const loadedYears = result.schedulesByYear && typeof result.schedulesByYear === 'object'
+        ? Object.keys(result.schedulesByYear).map(Number).filter(Number.isInteger)
+        : [];
 
-      if (schedEl && cleanSchedules) {
+      if (schedEl) {
         renderScheduleList(schedEl, cleanSchedules);
       }
-      if (tabSchedEl && cleanSchedules) {
+      if (tabSchedEl) {
         renderScheduleList(tabSchedEl, cleanSchedules);
       }
 
       // 5. 스케줄 데이터 콜백 (캘린더 매니저 등)
-      if (typeof onSchedulesLoaded === 'function' && cleanSchedules) {
-        onSchedulesLoaded(cleanSchedules);
+      if (typeof onSchedulesLoaded === 'function') {
+        onSchedulesLoaded(cleanSchedules, { availableYears, loadedYears });
       }
     }
 
@@ -205,6 +260,9 @@ export function initAppStorageData({
       'officialPlaylistVideos',
       'woniVideos',
       'blipSchedules',
+      'activeSchedules',
+      'availableScheduleYears',
+      'schedulesByYear',
       'isLive',
       'isLiveStreaming',
       'liveVideoInfo',

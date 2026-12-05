@@ -1,7 +1,7 @@
 // common/modules/modals.js - 설정 모달, 스케줄 상세 모달, 미디어 파서
 import { DEFAULT_USER_SETTINGS, FANPAGE_LIST, TAB_CONFIG_LIST, CHANNEL_DATA_MAP } from '../../constants.js';
 import { createScheduleModalHTML, createSettingsModalHTML } from '../templates.js';
-import { decodeHtmlEntities, escapeHtml } from './utils.js';
+import { decodeHtmlEntities, escapeHtml, resolveMediaIdToUrl } from './utils.js';
 import { getChannelIconHTML } from './calendar.js';
 import { initNavPosition, enableIframeScrollGuard, stopAllIframeMedia } from './tabs.js';
 import { getMemberDisplayName, getMemberAvatarUrl } from './storage.js';
@@ -88,6 +88,24 @@ export function linkifyMessage(text) {
   safeText = safeText.replace(/\r?\n/g, '<br>');
 
   return safeText;
+}
+
+export function collectScheduleMediaSources(scheduleData) {
+  if (!scheduleData || typeof scheduleData !== 'object') return [];
+  if (scheduleData.source === 'youtube') {
+    return [scheduleData.url, scheduleData.link].filter(Boolean);
+  }
+  const mediaUrls = Array.isArray(scheduleData.mediaIds)
+    ? scheduleData.mediaIds.map(resolveMediaIdToUrl).filter(Boolean)
+    : [];
+  return [
+    scheduleData.detail,
+    scheduleData.description,
+    scheduleData.link,
+    scheduleData.url,
+    ...mediaUrls,
+    ...(scheduleData.resolvedMediaUrls || [])
+  ].filter(Boolean);
 }
 
 export function parseMediaEmbeds(sources = [], isDark = false) {
@@ -237,18 +255,14 @@ export function showScheduleModal(scheduleData) {
     html += `<span class="detail-time"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px; margin-right:4px;"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>일시: ${escapeHtml(scheduleData.date)}${escapeHtml(timeStr)}</span>`;
   }
 
-  const ext = scheduleData.extField;
-  const location = scheduleData.location || (ext && ext.key === '장소' ? ext.value : (scheduleData.place || scheduleData.venue));
-  const channel = scheduleData.channel || (ext && (ext.key === '채널' || ext.key === '방송사') ? ext.value : null);
+  const location = scheduleData.location || scheduleData.place || scheduleData.venue;
+  const channel = scheduleData.channel;
 
   if (location && String(location).trim()) {
     html += `<span class="detail-time"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px; margin-right:4px;"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path><circle cx="12" cy="10" r="3"></circle></svg>장소: ${escapeHtml(String(location).trim())}</span>`;
   }
   if (channel && String(channel).trim()) {
     html += `<span class="detail-time"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px; margin-right:4px;"><rect x="2" y="7" width="20" height="15" rx="2" ry="2"></rect><polyline points="17 2 12 7 7 2"></polyline></svg>채널: ${escapeHtml(String(channel).trim())}</span>`;
-  }
-  if (ext && ext.key && ext.value && ext.key !== '장소' && ext.key !== '채널' && ext.key !== '방송사') {
-    html += `<span class="detail-time"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px; margin-right:4px;"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>${escapeHtml(ext.key)}: ${escapeHtml(String(ext.value).trim())}</span>`;
   }
 
   // Mnet / Blip 참석 멤버 정보 렌더링 (동일 멤버는 항상 동일한 대표 프로필 아이콘 및 활동명 렌더링)
@@ -284,20 +298,7 @@ export function showScheduleModal(scheduleData) {
   bodyContent.innerHTML = html;
 
   // 유튜브, 인스타, X, 틱톡 미디어 링크 자동 추출 및 세컨더리 카드 렌더링
-  let mediaSources = [];
-  if (scheduleData.source === 'youtube') {
-    // 공식 유튜브 영상 항목인 경우 해당 유튜브 링크만 정확하게 미디어 카드로 렌더링
-    mediaSources = [scheduleData.url, scheduleData.link].filter(Boolean);
-  } else {
-    // 일반 스케줄인 경우 상세 본문 및 링크에서 미디어 추출
-    mediaSources = [
-      scheduleData.detail,
-      scheduleData.description,
-      scheduleData.link,
-      scheduleData.url,
-      ...(scheduleData.resolvedMediaUrls || [])
-    ].filter(Boolean);
-  }
+  const mediaSources = collectScheduleMediaSources(scheduleData);
 
   let embedsHtml = parseMediaEmbeds(mediaSources, isDark);
 
@@ -357,7 +358,7 @@ export function initScheduleModal() {
     if (!overlay) return;
     overlay.style.display = 'none';
     stopAllIframeMedia(overlay);
-    const embedBody = document.getElementById('embedBodyContent');
+    const embedBody = document.getElementById('modalEmbedBodyContent');
     const embedCard = document.getElementById('modalEmbedCard');
     if (embedBody) embedBody.innerHTML = '';
     if (embedCard) embedCard.style.display = 'none';

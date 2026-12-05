@@ -358,5 +358,163 @@ test.describe('Ops Portal - Comprehensive E2E Test Suite', () => {
     await expect(page.locator('#stagingCountBadge')).toContainText('2건');
   });
 
+  // 10. 신규 일정 등록(custom_) 및 스테이징 반영
+  test('Create Custom Schedule: 새 일정 등록 시 custom_ 카드 생성 및 스테이징 반영', async ({ page }) => {
+    await page.click('#btnOpenAddModal');
+    await expect(page.locator('#editModalOverlay')).toHaveClass(/active/);
+
+    await page.fill('#formTitle', '신규 팬사인회 E2E');
+    await page.fill('#formDate', '2026-08-25');
+    await page.fill('#formEndDate', '2026-08-26');
+    await page.fill('#formLocation', '서울 코엑스');
+    await page.click('#scheduleEditForm button[type="submit"]');
+
+    await expect(page.locator('#stagingBar')).toBeVisible();
+    await expect(page.locator('#stagingCountBadge')).toContainText('1건');
+    const customCard = page.locator('#scheduleListContainer .schedule-card').filter({ hasText: '신규 팬사인회 E2E' });
+    await expect(customCard).toBeVisible();
+    await expect(customCard.locator('.badge-multiday')).toContainText('08.25 ~ 08.26');
+  });
+
+  // 11. 검색 & 카테고리 필터링
+  test('Search & Category Filter: 검색어 및 카테고리 칩 필터링 동작 확인', async ({ page }) => {
+    await page.click('#btnToggleSearch');
+    await page.fill('#searchInput', '천안');
+    await page.press('#searchInput', 'Enter');
+
+    const visibleCards = page.locator('#scheduleListContainer .schedule-card');
+    await expect(visibleCards).toHaveCount(1);
+    await expect(visibleCards.first()).toContainText('천안 K-컬처');
+
+    await page.click('#btnToggleSearch');
+    await page.locator('.filter-chips .chip[data-type="방송"]').click();
+    await expect(page.locator('#scheduleListContainer .schedule-card')).toHaveCount(2);
+  });
+
+  // 12. 제외 필터 설정 모달
+  test('Filter Rules Modal: 키워드 추가 및 적용 시 스테이징 바 (필터포함) 표시', async ({ page }) => {
+    await page.click('#btnOpenFilterModal');
+    await expect(page.locator('#filterModalOverlay')).toHaveClass(/active/);
+
+    await page.fill('#inputNewKeyword', '영통팬싸_테스트');
+    await page.click('#btnAddKeyword');
+    await page.click('#btnApplyFilterModal');
+
+    await expect(page.locator('#stagingBar')).toBeVisible();
+    await expect(page.locator('#stagingCountBadge')).toContainText('필터포함');
+  });
+
+  // 13. 클러스터 대표 지정 / 분리 / 원본 복원 / 스테이징 초기화
+  test('Cluster Primary, Unlink, Restore & Reset Staging: 전체 제어 및 초기화 확인', async ({ page }) => {
+    await page.evaluate(() => {
+      const items = [
+        { id: 'mnet_c1', title: '연결 대표 A', startTime: '2026-08-22T18:00:00+09:00', source: 'mnet', linkedScheduleIds: ['blip_c2'] },
+        { id: 'blip_c2', title: '연결 서브 B', startTime: '2026-08-22T18:00:00+09:00', source: 'blip', linkedScheduleIds: ['mnet_c1'] }
+      ];
+      window.rawBaseSchedules = items.map(i => ({ ...i }));
+      window.allSchedules = items;
+      window.currentViewDate = new Date(2026, 7, 1);
+      window.renderSchedules();
+      window.setClusterPrimary('blip_c2');
+      window.unlinkSchedulePair('mnet_c1', 'blip_c2');
+      window.restoreModifiedItem('mnet_c1');
+    });
+
+    await expect(page.locator('#stagingBar')).toBeVisible();
+    page.once('dialog', async (d) => d.accept());
+    await page.click('#btnResetStaging');
+    await expect(page.locator('#stagingBar')).toBeHidden();
+  });
+
+  // 14. 검수 모달 Diff 탭 + Mock Gist 3-Way 충돌 롤백 및 정상 PATCH 저장
+  test('Inspector Diff & Mock Gist 3-Way Save: 충돌 롤백 및 정상 PATCH payload 격리 검증', async ({ page }) => {
+    await page.evaluate(() => {
+      localStorage.setItem('RESCENE_OPS_TOKEN', 'ghp_mock_token_e2e');
+      const items = [
+        { id: 'mnet_sync_1', title: '원본 방송', startTime: '2026-08-18T18:00:00+09:00', source: 'mnet' }
+      ];
+      window.rawBaseSchedules = items.map(i => ({ ...i }));
+      window.allSchedules = items;
+      window.currentViewDate = new Date(2026, 7, 1);
+      window.renderSchedules();
+      window.openEditModalByKey('mnet_sync_1');
+    });
+
+    await page.fill('#formTitle', '로컬 수정 방송');
+    await page.click('#scheduleEditForm button[type="submit"]');
+    await expect(page.locator('#stagingBar')).toBeVisible();
+
+    // 검수 모달 Diff 탭 확인
+    await page.click('#btnSaveToGist');
+    await expect(page.locator('#userReviewModalOverlay')).toHaveClass(/active/);
+    await expect(page.locator('#inspectorDiffContainer')).toContainText('로컬 수정 방송');
+
+    // (a) 원격 충돌 + confirm 취소 -> PATCH 0회
+    let patchPayloads = [];
+    await page.route('https://api.github.com/gists/**', async (route) => {
+      const req = route.request();
+      if (req.method() === 'GET') {
+        const remoteOv = {
+          version: '2.0.0',
+          sourceOverrides: { mnet_sync_1: { title: '원격 동시 수정' } },
+          customSchedules: {}
+        };
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: {
+              'schedule-overrides.json': { truncated: false, content: JSON.stringify(remoteOv) }
+            }
+          })
+        });
+        return;
+      }
+      if (req.method() === 'PATCH') {
+        const body = req.postDataJSON();
+        patchPayloads.push(body);
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            files: {
+              'schedule-overrides.json': { truncated: false, content: body.files['schedule-overrides.json'].content }
+            }
+          })
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    page.once('dialog', async (d) => d.dismiss());
+    await page.click('#btnSaveOverridesOnly');
+    await page.waitForTimeout(200);
+    expect(patchPayloads.length).toBe(0);
+
+    // (b) 원격과 동기화된 상태에서 재수정 후 PATCH 1회 & schedule-overrides.json 단독 격리 검증
+    if (await page.locator('#userReviewModalOverlay').evaluate(el => el.classList.contains('active'))) {
+      await page.click('#btnCloseUserPreviewModal');
+    }
+    await page.evaluate(() => window.openEditModalByKey('mnet_sync_1'));
+    await page.fill('#formTitle', '최종 무충돌 방송');
+    await page.click('#scheduleEditForm button[type="submit"]');
+    await page.click('#btnSaveToGist');
+    await page.click('#btnSaveOverridesOnly');
+    await page.waitForTimeout(300);
+
+    expect(patchPayloads.length).toBe(1);
+    const fileKeys = Object.keys(patchPayloads[0].files || {});
+    expect(fileKeys).toEqual(['schedule-overrides.json']);
+  });
+
+  // 15. 320px 극소형 뷰포트 오버플로우 검증 (명세 Section 11)
+  test('Extreme Mobile 320px: 최소 뷰포트에서 가로 오버플로우 없음 검증', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 667 });
+    await page.waitForTimeout(100);
+    const isOverflowing = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+    expect(isOverflowing).toBe(false);
+  });
+
 });
 

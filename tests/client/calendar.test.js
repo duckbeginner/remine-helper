@@ -5,7 +5,6 @@ import { TestRunner, assert } from '../test-helper.js';
 import {
   parseSafeDate,
   cleanScheduleText,
-  deduplicateScheduleList,
   getScheduleTypeInfo,
   getMemberAttendeeBadgesHTML,
   createScheduleItemHTML
@@ -39,15 +38,10 @@ export async function run() {
     assert.strictEqual(cleaned, '방송 리센느 rescene 인기가요');
   });
 
-  // 3. deduplicateScheduleList: 순수 패스스루 검증
-  runner.test('deduplicateScheduleList: v2.0 스케줄 패스스루 및 배열 무결성 검증', () => {
-    const list = [
-      { id: 'item_1', title: '스케줄 A' },
-      { id: 'item_2', title: '스케줄 B' }
-    ];
-    const result = deduplicateScheduleList(list);
-    assert.strictEqual(result.length, 2);
-    assert.deepStrictEqual(deduplicateScheduleList([]), []);
+  // 3. 순수 뷰어 전환: 레거시 deduplicateScheduleList 제거 확인
+  runner.test('Pure Viewer: createScheduleItemHTML이 서버 정제 데이터를 변조 없이 렌더링', () => {
+    const html = createScheduleItemHTML({ id: 'mnet_1', title: '스케줄 A', startTime: '2026-09-10T14:00:00+09:00' }, 0);
+    assert(html.includes('스케줄 A'));
   });
 
   // 4. getScheduleTypeInfo: 순수 뷰어 보존 원칙 검증 (하드코딩 배제, 일반화된 속성 매트릭스)
@@ -130,6 +124,26 @@ export async function run() {
     // 제나 아바타 뱃지가 렌더링되었는지 확인
     assert(html.includes('icons/member_zena.jpeg'));
     assert(html.includes('title="제나"'));
+  });
+
+  runner.test('createScheduleItemHTML: 다일 일정(endTime) 기간 표기 및 단일 일정 유지 검증', () => {
+    const multiDayHtml = createScheduleItemHTML({
+      id: 'mnet_multi_1',
+      title: '서울 팝업스토어',
+      startTime: '2026-08-15T10:00:00+09:00',
+      endTime: '2026-08-17T20:00:00+09:00',
+      isAllday: true,
+      location: '성수동'
+    }, 0);
+    assert(multiDayHtml.includes('08/15~08/17 종일'), `다일 일정은 [MM/DD~MM/DD ...] 표기여야 합니다: ${multiDayHtml}`);
+
+    const sameDayHtml = createScheduleItemHTML({
+      id: 'blip_single_1',
+      title: '단일 방송',
+      startTime: '2026-08-15T17:00:00+09:00',
+      endTime: '2026-08-15T18:00:00+09:00'
+    }, 0);
+    assert(!sameDayHtml.includes('~'), '동일 일자 일정에는 범위(~)가 붙지 않아야 합니다.');
   });
 
   return runner.summary();

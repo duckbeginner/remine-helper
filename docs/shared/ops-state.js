@@ -648,10 +648,21 @@ export function mergeOverrides3Way(baseOverrides, draftOverrides, remoteOverride
     ? cloneFilterRules(draft.filterRules)
     : cloneFilterRules((remote && remote.filterRules) || draft.filterRules);
 
-  const pipeChanged = JSON.stringify(base.pipelineConfig) !== JSON.stringify(draft.pipelineConfig);
-  const mergedPipelineConfig = pipeChanged
-    ? clonePipelineConfig(draft.pipelineConfig)
-    : clonePipelineConfig((remote && remote.pipelineConfig) || draft.pipelineConfig);
+  const modeChanged = (base.pipelineConfig && base.pipelineConfig.mode) !== (draft.pipelineConfig && draft.pipelineConfig.mode);
+  const mergedMode = modeChanged
+    ? draft.pipelineConfig.mode
+    : ((remote && remote.pipelineConfig && remote.pipelineConfig.mode) || draft.pipelineConfig.mode);
+  const baseApprovedSet = new Set((base.pipelineConfig && base.pipelineConfig.approvedScheduleIds) || []);
+  const draftApprovedSet = new Set((draft.pipelineConfig && draft.pipelineConfig.approvedScheduleIds) || []);
+  const remoteApprovedArr = (remote && remote.pipelineConfig && Array.isArray(remote.pipelineConfig.approvedScheduleIds))
+    ? remote.pipelineConfig.approvedScheduleIds
+    : [];
+  const mergedApprovedSet = new Set(remoteApprovedArr.filter(id => draftApprovedSet.has(id) || !baseApprovedSet.has(id)));
+  for (const id of draftApprovedSet) mergedApprovedSet.add(id);
+  const mergedPipelineConfig = clonePipelineConfig({
+    mode: mergedMode,
+    approvedScheduleIds: Array.from(mergedApprovedSet)
+  });
 
   const mergedOverrides = {
     version: '2.0.0',

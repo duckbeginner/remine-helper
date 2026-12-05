@@ -186,13 +186,95 @@ export async function run() {
     const res2 = mergeOverrides3Way(base, conflictDraft, conflictRemote, []);
     assert.deepStrictEqual(res2.conflicts, ['mnet_1']);
 
-    // Fail-Closed 서킷 브레이커: 15건 -> 3건 급감 차단
+    // Fail-Closed 서킷 브레이커 전 구간 검증: 15건 -> 3건 급감 차단
     const bigRemote = normalizeOverridesV2({
       sourceOverrides: Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`mnet_${i}`, { title: `T${i}` }]))
     });
     assert.throws(() => {
       evaluateCircuitBreaker(bigRemote, base, { mnet_0: { title: 'T0' } }, {});
     }, /안전 차단기/);
+
+    // 100+ 소스 30% 이상 급감 차단
+    const hundredRemote = normalizeOverridesV2({
+      sourceOverrides: Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`mnet_${i}`, { title: `T${i}` }]))
+    });
+    assert.throws(() => {
+      evaluateCircuitBreaker(
+        hundredRemote,
+        base,
+        Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`mnet_${i}`, { title: `T${i}` }])),
+        {}
+      );
+    }, /안전 차단기/);
+
+    // 10+ 커스텀 50% 이상 급감 차단
+    const customRemote = normalizeOverridesV2({
+      customSchedules: Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`custom_${i}`, { id: `custom_${i}`, title: `C${i}`, startTime: '2026-12-01T10:00:00+09:00' }]))
+    });
+    assert.throws(() => {
+      evaluateCircuitBreaker(
+        customRemote,
+        base,
+        {},
+        Object.fromEntries(Array.from({ length: 4 }, (_, i) => [`custom_${i}`, { id: `custom_${i}` }]))
+      );
+    }, /커스텀 일정/);
+
+    // 10~29 링크 급감 차단 (12 -> 4) & 30+ 링크 급감 차단 (30 -> 15) & 정상 범위 통과 (15 -> 12)
+    const linkRemote12 = normalizeOverridesV2({
+      sourceOverrides: Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`mnet_${i}`, { linkedScheduleIds: [`blip_${i}`] }]))
+    });
+    assert.throws(() => {
+      evaluateCircuitBreaker(
+        linkRemote12,
+        base,
+        Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`mnet_${i}`, i < 4 ? { linkedScheduleIds: [`blip_${i}`] } : { title: 'x' }])),
+        {}
+      );
+    }, /연결 일정/);
+
+    const linkRemote30 = normalizeOverridesV2({
+      sourceOverrides: Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`mnet_${i}`, { linkedScheduleIds: [`blip_${i}`] }]))
+    });
+    assert.throws(() => {
+      evaluateCircuitBreaker(
+        linkRemote30,
+        base,
+        Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`mnet_${i}`, i < 15 ? { linkedScheduleIds: [`blip_${i}`] } : { title: 'x' }])),
+        {}
+      );
+    }, /연결 일정/);
+
+    assert.strictEqual(
+      evaluateCircuitBreaker(
+        bigRemote,
+        base,
+        Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`mnet_${i}`, { title: `T${i}` }])),
+        {}
+      ),
+      true
+    );
+
+    // pipelineConfig & filterRules 3-Way 병합 + custom_ 삭제 격리
+    const baseCfg = normalizeOverridesV2({
+      pipelineConfig: { mode: 'auto', approvedScheduleIds: ['mnet_1'] },
+      customSchedules: { custom_del: { id: 'custom_del', title: '삭제대상', startTime: '2026-12-01T10:00:00+09:00' } }
+    });
+    const draftCfg = normalizeOverridesV2({
+      pipelineConfig: { mode: 'review', approvedScheduleIds: ['mnet_1', 'mnet_2'] },
+      customSchedules: { custom_del: { id: 'custom_del', title: '삭제대상', startTime: '2026-12-01T10:00:00+09:00', isDeleted: true } },
+      filterRules: { enabled: true, excludeKeywords: ['직캠'], excludeShorts: true, excludeTypes: [], excludeChannels: [] }
+    });
+    const remoteCfg = normalizeOverridesV2({
+      pipelineConfig: { mode: 'auto', approvedScheduleIds: ['mnet_1', 'mnet_3'] }
+    });
+    const mergedCfg = mergeOverrides3Way(baseCfg, draftCfg, remoteCfg, []);
+    assert.strictEqual(mergedCfg.mergedOverrides.pipelineConfig.mode, 'review');
+    assert(mergedCfg.mergedOverrides.pipelineConfig.approvedScheduleIds.includes('mnet_2'));
+    assert(mergedCfg.mergedOverrides.pipelineConfig.approvedScheduleIds.includes('mnet_3'));
+    assert.strictEqual(mergedCfg.mergedOverrides.customSchedules.custom_del.isDeleted, true);
+    assert.strictEqual(mergedCfg.mergedOverrides.sourceOverrides.custom_del, undefined);
+    assert.deepStrictEqual(mergedCfg.mergedOverrides.filterRules.excludeKeywords, ['직캠']);
   });
 
   return runner.summary();

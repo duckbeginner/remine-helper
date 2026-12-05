@@ -40,7 +40,7 @@
     "default_icon": "icons/logo32.png",
     "default_panel": "sidepanel.html"
   },
-  "content_security_policy": "script-src 'self'; object-src 'self'; frame-src 'self' https://adam-yam.github.io https://clip.naver.com https://*.youtube.com https://*.instagram.com https://www.tiktok.com https://*.x.com https://platform.twitter.com https://syndication.twitter.com;",
+  "content_security_policy": "script-src 'self'; object-src 'self'; frame-src 'self' https://duckbeginner.github.io https://adam-yam.github.io https://clip.naver.com https://*.youtube.com https://*.instagram.com https://*.tiktok.com https://*.x.com https://platform.twitter.com https://syndication.twitter.com;",
   "browser_specific_settings": {
     "gecko": {
       "id": "{8e25f021-4c94-49f8-91b7-18f5f3e5a810}",

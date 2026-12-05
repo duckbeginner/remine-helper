@@ -22,10 +22,12 @@ import { run as runStorageTest } from './client/storage.test.js';
 import { run as runModalsTest } from './client/modals.test.js';
 import { run as runTemplatesTest } from './client/templates.test.js';
 import { run as runBackgroundTest } from './client/background.test.js';
+import { run as runBackgroundRuntimeTest } from './client/background-runtime.test.js';
 import { run as runYoutubeTest } from './client/youtube.test.js';
 import { run as runSnsTest } from './client/sns.test.js';
 import { run as runTabsThemeTest } from './client/tabs-theme.test.js';
 import { run as runUnnecessaryRefreshTest } from './client/unnecessary-refresh-prevent.test.js';
+import { run as runYearLazyLoadTest } from './client/year-lazy-load.test.js';
 
 // 3. 데이터 허브 파이프라인 및 시드 테스트
 import { run as runSeedsTest } from './data-hub/seeds.test.js';
@@ -111,10 +113,12 @@ async function main() {
     runModalsTest,
     runTemplatesTest,
     runBackgroundTest,
+    runBackgroundRuntimeTest,
     runYoutubeTest,
     runSnsTest,
     runTabsThemeTest,
-    runUnnecessaryRefreshTest
+    runUnnecessaryRefreshTest,
+    runYearLazyLoadTest
   ];
 
   for (const suite of clientSuites) {

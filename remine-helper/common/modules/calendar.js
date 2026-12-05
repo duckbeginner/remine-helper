@@ -2,6 +2,7 @@
 import { MEMBER_ID_MAP, MEMBER_NICKNAME_MAP, MEMBER_AVATAR_MAP } from '../../constants.js';
 import { parseSafeDate, cleanScheduleText, cleanDisplayTitle, escapeHtml, getKstDateString } from './utils.js';
 import { showScheduleModal } from './modals.js';
+import { getAdjacentUnloadedYear } from './schedule-store.js';
 
 export { parseSafeDate, cleanScheduleText, cleanDisplayTitle, getKstDateString };
 
@@ -55,18 +56,6 @@ export function getMemberAttendeeBadgesHTML(attendees) {
   return `<span class="schedule-attendees-badges" style="display:inline-flex; align-items:center; gap:2px; margin-left:4px; vertical-align:middle;">${badges.join('')}</span>`;
 }
 
-export function deduplicateScheduleList(schedules = []) {
-  if (!Array.isArray(schedules) || schedules.length === 0) return [];
-  // 백엔드 Central Data Hub(schedule.js v2.0)에서 이미 고유 ID 부여, 중복 제거, 쇼츠/투표 필터링,
-  // Gist 오버라이드 합성이 완벽하게 완료되어 발행되므로 클라이언트는 순수 뷰어로서 그대로 즉각 반환합니다.
-  return schedules;
-}
-
-// 브라우저 윈도우 환경 안전 바인딩
-if (typeof window !== 'undefined') {
-  window.deduplicateScheduleList = deduplicateScheduleList;
-}
-
 // 순수 스타일 매퍼: 서버(SSOT)가 확정한 typeText를 100% 최우선 보존하며 본문/URL로 인한 변조를 전면 금지합니다.
 export function getScheduleTypeInfo(item) {
   if (!item) {
@@ -93,10 +82,10 @@ export function getScheduleTypeInfo(item) {
       7: "일정"
     };
     typeText = typeMap[item.typeId] || "일정";
-  } else if (item.channel || (item.extField && (item.extField.key === '채널' || item.extField.key === '방송사'))) {
+  } else if (item.channel) {
     // 4. 최소 폴백: 채널/방송사 정보가 있는 경우
     typeText = "방송";
-  } else if (item.location || (item.extField && item.extField.key === '장소')) {
+  } else if (item.location) {
     // 5. 최소 폴백: 장소 정보가 있는 경우
     typeText = "행사";
   } else {
@@ -129,7 +118,7 @@ export function getChannelIconHTML(item, { isSmall = false } = {}) {
   const size = isSmall ? 11 : 14;
   const margin = isSmall ? 'margin-right:2px; vertical-align:-1px;' : 'margin-right:4px; vertical-align:-2px;';
 
-  const channelName = String(item.channel || (item.extField && item.extField.value) || '').trim();
+  const channelName = String(item.channel || '').trim();
 
   // 1. 원이 개인 채널
   const isWoni = Boolean(item.isWoniYoutube) ||
@@ -182,6 +171,20 @@ export function createScheduleItemHTML(item, globalIdx = 0, nextIndex = -1) {
     dateLabel = `${month}/${day}`;
   }
 
+  const startDateKey = `${itemYear}-${month}-${day}`;
+  const endD = item.endTime ? parseSafeDate(item.endTime) : null;
+  if (endD && endD.getTime() > d.getTime()) {
+    const endY = endD.getFullYear();
+    const endM = String(endD.getMonth() + 1).padStart(2, '0');
+    const endDay = String(endD.getDate()).padStart(2, '0');
+    if (`${endY}-${endM}-${endDay}` !== startDateKey) {
+      const endPart = (endY !== currentYear && endY !== itemYear)
+        ? `'${String(endY).slice(2)}.${endM}/${endDay}`
+        : `${endM}/${endDay}`;
+      dateLabel = `${dateLabel}~${endPart}`;
+    }
+  }
+
   let h = d.getHours();
   const m = String(d.getMinutes()).padStart(2, '0');
   const isAllDay = Boolean(item.isAllday || (h === 0 && m === '00' && String(rawDate).includes('T15:00:00')));
@@ -202,17 +205,13 @@ export function createScheduleItemHTML(item, globalIdx = 0, nextIndex = -1) {
   const fullTitle = cleanDisplayTitle(item.title || item.message || '스케줄');
   const cleanTitle = cleanDisplayTitle(item.title || item.message || '스케줄', 42);
   let extraInfo = '';
-  const ext = item.extField;
-  const loc = item.location || (ext && ext.key === '장소' ? ext.value : null);
-  const ch = item.channel || (ext && (ext.key === '채널' || ext.key === '방송사') ? ext.value : null);
+  const loc = item.location;
+  const ch = item.channel;
 
   if (loc && String(loc).trim()) {
     extraInfo = ` <span class="schedule-ext-info" style="color:#888; font-size:10.5px; margin-left:4px; display:inline-flex; align-items:center; gap:2px;"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px; flex-shrink:0;"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path><circle cx="12" cy="10" r="3"></circle></svg>${escapeHtml(String(loc).trim())}</span>`;
   } else if (ch && String(ch).trim()) {
     extraInfo = ` <span class="schedule-ext-info" style="color:#888; font-size:10.5px; margin-left:4px; display:inline-flex; align-items:center; gap:2px;"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px; flex-shrink:0;"><rect x="2" y="7" width="20" height="15" rx="2" ry="2"></rect><polyline points="17 2 12 7 7 2"></polyline></svg>${escapeHtml(String(ch).trim())}</span>`;
-  } else if (ext && ext.value && String(ext.value).trim()) {
-    const keyLabel = ext.key ? `${ext.key}: ` : '';
-    extraInfo = ` <span class="schedule-ext-info" style="color:#888; font-size:10.5px; margin-left:4px;">(${escapeHtml(keyLabel)}${escapeHtml(String(ext.value).trim())})</span>`;
   }
 
   // 참석 멤버 미니 아바타 뱃지 (14px)
@@ -235,11 +234,8 @@ export function createScheduleItemHTML(item, globalIdx = 0, nextIndex = -1) {
   `;
 }
 
-export function renderScheduleList(container, schedules = [], isDark = false, onSelectDate) {
+export function renderScheduleList(container, schedules = [], isDark = false, onSelectDate, options = {}) {
   if (!container) return;
-
-  // 지능형 중복 병합 및 제외 필터 적용
-  schedules = deduplicateScheduleList(schedules);
 
   // 정책 1: 날짜 및 제목이 없는 비정상/결측 일정은 일반 화면 렌더링에서 100% 제외(스킵)
   schedules = (schedules || []).filter(item => {
@@ -387,23 +383,44 @@ export function renderScheduleList(container, schedules = [], isDark = false, on
     setTimeout(() => { isScrollingLoading = false; }, 60);
   }
 
+  const onBoundaryReached = typeof options?.onBoundaryReached === 'function' ? options.onBoundaryReached : null;
+  let lastBoundaryEmit = 0;
+  const emitBoundary = (direction) => {
+    if (!onBoundaryReached) return;
+    const nowMs = Date.now();
+    if (nowMs - lastBoundaryEmit < 1200) return;
+    lastBoundaryEmit = nowMs;
+    onBoundaryReached(direction);
+  };
+
   // 양방향 무한 스크롤 핸들러 (위/아래 250px 사전 감지로 끊김 없는 매끄러운 추가 로드)
   scrollEl.onscroll = () => {
     if (scrollEl.scrollTop <= 250 && startIndex > 0) {
       loadPastItems();
     } else if (scrollEl.scrollTop + scrollEl.clientHeight >= scrollEl.scrollHeight - 250 && endIndex < schedules.length) {
       loadFutureItems();
+    } else if (scrollEl.scrollTop <= 10 && startIndex === 0) {
+      emitBoundary('past');
+    } else if (scrollEl.scrollTop + scrollEl.clientHeight >= scrollEl.scrollHeight - 10 && endIndex >= schedules.length) {
+      emitBoundary('future');
     }
   };
 
-  // 휠(Wheel) 바운스 감지 (최상단/최하단 도달 시 추가 스크롤 감지, passive 리스너로 100% 네이티브 스크롤 보장)
-  scrollEl.addEventListener('wheel', (e) => {
-    if (e.deltaY < 0 && scrollEl.scrollTop <= 10 && startIndex > 0) {
-      loadPastItems();
-    } else if (e.deltaY > 0 && scrollEl.scrollTop + scrollEl.clientHeight >= scrollEl.scrollHeight - 10 && endIndex < schedules.length) {
-      loadFutureItems();
+  // 휠(Wheel) 바운스 감지 (재호출 시 리스너 누적 방지 + passive 리스너로 네이티브 스크롤 보장)
+  if (scrollEl._remineWheelHandler) {
+    scrollEl.removeEventListener('wheel', scrollEl._remineWheelHandler);
+  }
+  const wheelHandler = (e) => {
+    if (e.deltaY < 0 && scrollEl.scrollTop <= 10) {
+      if (startIndex > 0) loadPastItems();
+      else emitBoundary('past');
+    } else if (e.deltaY > 0 && scrollEl.scrollTop + scrollEl.clientHeight >= scrollEl.scrollHeight - 10) {
+      if (endIndex < schedules.length) loadFutureItems();
+      else emitBoundary('future');
     }
-  }, { passive: true });
+  };
+  scrollEl._remineWheelHandler = wheelHandler;
+  scrollEl.addEventListener('wheel', wheelHandler, { passive: true });
 
   // 클릭 이벤트 위임 (동적으로 추가된 일정 아이템도 안정적으로 모달 오픈)
   container.onclick = (e) => {
@@ -418,26 +435,31 @@ export function renderScheduleList(container, schedules = [], isDark = false, on
     if (item) {
       const d = parseSafeDate(item.startTime || item.date);
       if (!d) return;
-      const dateStr = `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
+      const startDateStr = `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
+      const endD = item.endTime ? parseSafeDate(item.endTime) : null;
+      const endDateStr = endD ? `${endD.getFullYear()}.${String(endD.getMonth() + 1).padStart(2, '0')}.${String(endD.getDate()).padStart(2, '0')}` : '';
+      const isMultiDay = Boolean(endD && endD.getTime() > d.getTime() && endDateStr !== startDateStr);
+      const dateStr = isMultiDay ? `${startDateStr} ~ ${endDateStr}` : startDateStr;
+
       let h = d.getHours();
       const m = String(d.getMinutes()).padStart(2, '0');
       const isAllDay = Boolean(item.isAllday || (h === 0 && m === '00' && String(item.startTime || item.date).includes('T15:00:00')));
       const ap = h >= 12 ? '오후' : '오전';
       const displayH = h % 12 || 12;
-      const timeStr = isAllDay ? '종일 일정' : `${ap} ${displayH}:${m}`;
+      const timeStr = isAllDay ? (isMultiDay ? '연속 일정' : '종일 일정') : `${ap} ${displayH}:${m}`;
       const { typeText } = getScheduleTypeInfo(item);
 
-      const ext = item.extField;
       showScheduleModal({
         title: item.title || item.message || '스케줄 상세 정보',
         date: dateStr,
         time: timeStr,
         type: typeText,
-        location: item.location || (ext && ext.key === '장소' ? ext.value : ''),
-        channel: item.channel || (ext && (ext.key === '채널' || ext.key === '방송사') ? ext.value : ''),
-        extField: ext || null,
+        source: item.source || '',
+        location: item.location || '',
+        channel: item.channel || '',
         detail: item.message || item.description || item.detail || item.title,
         link: item.url || item.link,
+        mediaIds: item.mediaIds || [],
         starAttendees: item.starAttendees || [],
         resolvedMediaUrls: item.resolvedMediaUrls || []
       });
@@ -456,9 +478,6 @@ export function renderScheduleList(container, schedules = [], isDark = false, on
 
 export function renderCalendar(gridEl, titleEl, currentDate, schedules = [], onSelectEvent) {
   if (!gridEl) return;
-
-  // 지능형 중복 병합 및 제외 필터 적용
-  schedules = deduplicateScheduleList(schedules);
 
   const year = currentDate.getFullYear();
   const month = currentDate.getMonth();
@@ -628,7 +647,6 @@ export function renderCalendar(gridEl, titleEl, currentDate, schedules = [], onS
           badge.addEventListener("click", (e) => {
             e.stopPropagation();
             if (typeof onSelectEvent === 'function') {
-              const ext = item.extField;
               onSelectEvent({
                 title: displayTitle,
                 pureTitle: fullPureTitle,
@@ -636,10 +654,12 @@ export function renderCalendar(gridEl, titleEl, currentDate, schedules = [], onS
                 date: dateForModal,
                 time: timeStrForModal,
                 type: typeText,
-                location: item.location || (ext && ext.key === '장소' ? ext.value : ''),
-                channel: item.channel || (ext && (ext.key === '채널' || ext.key === '방송사') ? ext.value : ''),
-                extField: ext || null,
+                source: item.source || '',
+                location: item.location || '',
+                channel: item.channel || '',
                 detail: item.message || item.description || '',
+                mediaIds: item.mediaIds || [],
+                resolvedMediaUrls: item.resolvedMediaUrls || [],
                 starAttendees: item.starAttendees || [],
                 url: item.url || item.link || ''
               });
@@ -676,11 +696,39 @@ export function initCalendarManager({
   viewListBtnId = 'spViewListBtn',
   navControlsId = 'spCalendarNavControls',
   listNavControlsId = 'spScheduleListNavControls',
-  initialDate = new Date()
+  initialDate = new Date(),
+  onYearNeeded = null
 } = {}) {
   let currentDate = new Date(initialDate);
   let globalSchedules = [];
+  let availableYears = [];
+  let loadedYears = [];
+  const requestedYears = new Set();
   let currentMode = 'calendar'; // 'calendar' | 'list'
+
+  const triggerYearLoad = (yr) => {
+    const targetYear = Number(yr);
+    if (!Number.isInteger(targetYear)) return;
+    if (availableYears.length > 0 && !availableYears.includes(targetYear)) return;
+    if (loadedYears.includes(targetYear) || requestedYears.has(targetYear)) return;
+    requestedYears.add(targetYear);
+
+    if (typeof onYearNeeded === 'function') {
+      onYearNeeded(targetYear);
+      return;
+    }
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+      try {
+        chrome.runtime.sendMessage({ action: 'ENSURE_SCHEDULE_YEAR', year: targetYear }, (response) => {
+          if (chrome.runtime.lastError || (response && response.success === false)) {
+            requestedYears.delete(targetYear);
+          }
+        });
+      } catch (_e) {
+        requestedYears.delete(targetYear);
+      }
+    }
+  };
 
   const gridEl = typeof gridId === 'string' ? document.getElementById(gridId) : gridId;
   const titleEl = typeof titleId === 'string' ? document.getElementById(titleId) : titleId;
@@ -696,15 +744,28 @@ export function initCalendarManager({
   const navControls = typeof navControlsId === 'string' ? document.getElementById(navControlsId) : navControlsId;
   const listNavControls = typeof listNavControlsId === 'string' ? document.getElementById(listNavControlsId) : listNavControlsId;
 
+  function renderListWithBoundary() {
+    if (!tabListEl || globalSchedules.length === 0) return;
+    renderScheduleList(tabListEl, globalSchedules, false, null, {
+      onBoundaryReached: (direction) => {
+        const edgeDate = direction === 'past'
+          ? parseSafeDate(globalSchedules[0]?.startTime || globalSchedules[0]?.date)
+          : parseSafeDate(globalSchedules[globalSchedules.length - 1]?.startTime || globalSchedules[globalSchedules.length - 1]?.date);
+        const edgeYear = edgeDate ? edgeDate.getFullYear() : currentDate.getFullYear();
+        const nextYear = getAdjacentUnloadedYear(direction, loadedYears, availableYears, edgeYear);
+        if (nextYear) triggerYearLoad(nextYear);
+      }
+    });
+  }
+
   function update() {
+    triggerYearLoad(currentDate.getFullYear());
     if (gridEl) {
       renderCalendar(gridEl, titleEl, currentDate, globalSchedules, (eventData) => {
         showScheduleModal(eventData);
       });
     }
-    if (tabListEl && globalSchedules.length > 0) {
-      renderScheduleList(tabListEl, globalSchedules);
-    }
+    renderListWithBoundary();
   }
 
   function setMode(mode) {
@@ -723,9 +784,7 @@ export function initCalendarManager({
       if (viewListBtn) viewListBtn.classList.add('active');
       if (navControls) navControls.style.display = 'none';
       if (listNavControls) listNavControls.style.display = 'flex';
-      if (tabListEl && globalSchedules.length > 0) {
-        renderScheduleList(tabListEl, globalSchedules);
-      }
+      renderListWithBoundary();
     }
   }
 
@@ -760,7 +819,7 @@ export function initCalendarManager({
   if (todayListBtn) {
     todayListBtn.addEventListener('click', () => {
       if (tabListEl && globalSchedules.length > 0) {
-        renderScheduleList(tabListEl, globalSchedules);
+        renderListWithBoundary();
         const activeItem = tabListEl.querySelector('.sched-list-item.nearest-active') || tabListEl.querySelector('.sched-list-item.today');
         if (activeItem) {
           activeItem.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -773,6 +832,12 @@ export function initCalendarManager({
     setSchedules: (schedules) => {
       globalSchedules = schedules || [];
       update();
+    },
+    setAvailableYears: (avail = [], loaded = []) => {
+      availableYears = Array.isArray(avail) ? avail.map(Number).filter(Number.isInteger) : [];
+      loadedYears = Array.isArray(loaded) ? loaded.map(Number).filter(Number.isInteger) : [];
+      requestedYears.clear();
+      loadedYears.forEach(y => requestedYears.add(y));
     },
     refresh: update,
     setMode,

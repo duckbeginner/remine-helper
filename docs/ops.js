@@ -1022,10 +1022,11 @@ import {
       if (ongoingItems.length > 0) {
         const ongoingInner = renderGroupItems(ongoingItems);
         if (ongoingInner) {
+          const ongoingCardCount = (ongoingInner.match(/class="schedule-card\b/g) || []).length || ongoingItems.length;
           html += `
             <div class="date-group date-group-ongoing">
               <div class="date-header ongoing-group-header">
-                📌 이전 달부터 진행 중 (${ongoingItems.length}건)
+                📌 이전 달부터 진행 중 (${ongoingCardCount}건)
               </div>
               ${ongoingInner}
             </div>
@@ -1602,7 +1603,7 @@ import {
           btnModalRestoreOriginal.onclick = () => {
             document.getElementById('formTitle').value = rawItem.title || '';
             if (rawItem.startTime) {
-              const d = new Date(rawItem.startTime);
+              const d = getKstDate(rawItem.startTime);
               document.getElementById('formDate').value = formatDateYMD(d);
               if (!rawItem.isAllday) {
                 const h = String(d.getHours()).padStart(2, '0');
@@ -1614,6 +1615,24 @@ import {
             } else {
               document.getElementById('formDate').value = '';
               document.getElementById('formTime').value = '';
+            }
+            const endDateEl = document.getElementById('formEndDate');
+            const endTimeEl = document.getElementById('formEndTime');
+            if (endDateEl && endTimeEl) {
+              if (rawItem.endTime && rawItem.endTime !== rawItem.startTime && !Number.isNaN(Date.parse(rawItem.endTime))) {
+                const ed = getKstDate(rawItem.endTime);
+                endDateEl.value = formatDateYMD(ed);
+                if (!rawItem.isAllday) {
+                  const eh = String(ed.getHours()).padStart(2, '0');
+                  const em = String(ed.getMinutes()).padStart(2, '0');
+                  endTimeEl.value = `${eh}:${em}`;
+                } else {
+                  endTimeEl.value = '';
+                }
+              } else {
+                endDateEl.value = '';
+                endTimeEl.value = '';
+              }
             }
             const rawResolvedType = rawItem.typeText || resolveScheduleType(rawItem) || '기타';
             document.getElementById('formType').value = rawResolvedType;

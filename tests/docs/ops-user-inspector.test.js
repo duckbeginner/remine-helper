@@ -25,7 +25,7 @@ export async function run() {
     fs.readFileSync(OPS_JS_PATH, 'utf8')
   ].join('\n');
   const storageModule = await import(STORAGE_MODULE_PATH);
-  const { filterAndDeduplicateSchedules } = storageModule;
+  const { mergeYearSchedules } = storageModule;
 
   // ─────────────────────────────────────────────────────────────
   // 1. 마스터 스케줄 537건 기준선 무결성 검증
@@ -42,9 +42,9 @@ export async function run() {
   });
 
   // ─────────────────────────────────────────────────────────────
-  // 2. 클라이언트 filterAndDeduplicateSchedules 안전망 및 정상 일정 보존 검증
+  // 2. 클라이언트 순수 뷰어(mergeYearSchedules) 안전망 및 정상 일정 보존 검증
   // ─────────────────────────────────────────────────────────────
-  runner.test('Client Filter: 본문에 참고 영상/쇼츠 링크가 있어도 정상 행사가 오인 삭제되지 않음 검증', () => {
+  runner.test('Client Pure Viewer: 본문에 참고 영상/쇼츠 링크가 있어도 정상 행사가 오인 삭제되지 않음 검증', () => {
     const mockEvents = [
       {
         id: 'custom_240803_837833',
@@ -66,17 +66,17 @@ export async function run() {
       }
     ];
 
-    const filtered = filterAndDeduplicateSchedules(mockEvents);
-    assert.strictEqual(filtered.length, 2, '중복 1건만 제거되고 삼성 라이온즈 시구/공연은 반드시 보존되어야 합니다.');
+    const filtered = mergeYearSchedules({}, mockEvents);
+    assert.strictEqual(filtered.length, 2, '중복 1건만 병합되고 삼성 라이온즈 시구/공연은 반드시 보존되어야 합니다.');
     assert(filtered.some(i => i.id === 'custom_240803_837833'), '삼성 라이온즈 시구 일정이 보존되어야 합니다.');
     assert(filtered.some(i => i.id === 'mock_normal_1'), '인기가요 일정이 보존되어야 합니다.');
   });
 
-  runner.test('Client Filter: 빈 배열 및 비정상 입력 방어', () => {
-    assert.deepStrictEqual(filterAndDeduplicateSchedules(null), []);
-    assert.deepStrictEqual(filterAndDeduplicateSchedules(undefined), []);
-    assert.deepStrictEqual(filterAndDeduplicateSchedules([]), []);
-    assert.deepStrictEqual(filterAndDeduplicateSchedules([null, undefined]), []);
+  runner.test('Client Pure Viewer: 빈 배열 및 비정상 입력 방어', () => {
+    assert.deepStrictEqual(mergeYearSchedules(null, null), []);
+    assert.deepStrictEqual(mergeYearSchedules(undefined, undefined), []);
+    assert.deepStrictEqual(mergeYearSchedules({}, []), []);
+    assert.deepStrictEqual(mergeYearSchedules({}, [null, undefined]), []);
   });
 
   // ─────────────────────────────────────────────────────────────

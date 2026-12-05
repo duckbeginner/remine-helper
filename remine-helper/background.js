@@ -1,4 +1,5 @@
 import { parseSafeDate, cleanDisplayTitle, decodeHtmlEntities } from './common/modules/utils.js';
+import { buildYearScheduleUrls, mergeYearSchedules } from './common/modules/schedule-store.js';
 
 // =========================================================================
 // 환경 감지 & 콘솔 로깅 제어 (로컬 개발/테스트 모드에서만 console.log 활성화)
@@ -62,8 +63,6 @@ const CSP_URL_PATTERNS = [
   "*://clip.naver.com/*"
 ];
 
-const USER_AGENT_RULES = [];
-
 function updateResponseCspHeaders(details) {
   const responseHeaders = details.responseHeaders || [];
   let found = false;
@@ -83,26 +82,6 @@ function updateResponseCspHeaders(details) {
   return { responseHeaders: modifiedHeaders };
 }
 
-function updateRequestUserAgent(details) {
-  const headers = details.requestHeaders || [];
-  const rule = USER_AGENT_RULES.find(r => {
-    const pattern = r.urlPattern.replace(/\*/g, '.*');
-    const regex = new RegExp(pattern);
-    return regex.test(details.url);
-  });
-
-  if (rule) {
-    for (let i = 0; i < headers.length; i++) {
-      if (headers[i].name.toLowerCase() === 'user-agent') {
-        headers[i].value = rule.userAgent;
-        break;
-      }
-    }
-  }
-
-  return { requestHeaders: headers };
-}
-
 try {
   if (chrome.webRequest && chrome.webRequest.onHeadersReceived && CSP_URL_PATTERNS && CSP_URL_PATTERNS.length > 0) {
     chrome.webRequest.onHeadersReceived.addListener(
@@ -113,19 +92,6 @@ try {
   }
 } catch (e) {
   console.warn('onHeadersReceived listener registration failed:', e && e.message);
-}
-
-try {
-  const uaPatterns = (USER_AGENT_RULES || []).map(r => r.urlPattern).filter(Boolean);
-  if (chrome.webRequest && chrome.webRequest.onBeforeSendHeaders && uaPatterns.length > 0) {
-    chrome.webRequest.onBeforeSendHeaders.addListener(
-      updateRequestUserAgent,
-      { urls: uaPatterns, types: ["sub_frame"] },
-      ["blocking", "requestHeaders"]
-    );
-  }
-} catch (e) {
-  console.warn('onBeforeSendHeaders listener registration failed:', e && e.message);
 }
 
 // 브라우저 툴바 액션 클릭 및 사이드바/사이드패널 동작 설정
@@ -200,6 +166,9 @@ function initBackgroundAlarms() {
 
 // 서비스 워커 기동 시 최상위 레벨에서 알람 상태 즉시 보장
 initBackgroundAlarms();
+
+let lastBackgroundRefreshTime = 0;
+let backgroundRefreshPromise = null;
 
 // 초기 로컬 데이터 부재 시(설치 직후 또는 브라우저 재기동 시) 즉시 1회 백그라운드 데이터 동기화 보장
 (async function checkInitialDataOnStartup() {
@@ -445,13 +414,18 @@ function checkDailyScheduleNotification(schedules) {
       return;
     }
 
-    // 영상 일정을 제외한 순수 스케줄만 필터링
+    // 영상 일정을 제외한 순수 스케줄만 필터링 (오늘 시작 + 오늘 진행 중인 다일 일정 포함)
+    const toLocalYmd = (dateObj) => `${dateObj.getFullYear()}-${String(dateObj.getMonth() + 1).padStart(2, '0')}-${String(dateObj.getDate()).padStart(2, '0')}`;
     const todaySchedules = schedules.filter(item => {
       if (isVideoScheduleItem(item)) return false;
       const d = parseSafeDate(item.startTime);
       if (!d) return false;
-      const itemDateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-      return itemDateStr === todayStr;
+      const startDateStr = toLocalYmd(d);
+      if (startDateStr === todayStr) return true;
+      const endD = item.endTime ? parseSafeDate(item.endTime) : null;
+      if (!endD) return false;
+      const endDateStr = toLocalYmd(endD);
+      return startDateStr <= todayStr && endDateStr >= todayStr;
     });
 
     if (todaySchedules.length === 0) return;
@@ -776,7 +750,130 @@ async function fetchFromCentralDataHub(force = false) {
   return null;
 }
 
-// 2계층: 마스터 스케줄 아카이브 다운로드 (신규 일정 변경 시 단 1회 백그라운드 동기화, ETag 지원)
+const inFlightYearFetches = new Map();
+
+// 2계층(연도 분할): 특정 연도 schedules-{YYYY}.json 온디맨드 로드 (ETag 조건부 캐싱 지원)
+async function fetchYearSchedules(year, force = false) {
+  const urls = buildYearScheduleUrls(year);
+  if (urls.length === 0) return null;
+
+  let savedEtag = null;
+  if (!force) {
+    const local = await safeStorageGet(['scheduleYearEtags']);
+    savedEtag = local?.scheduleYearEtags?.[String(year)] || null;
+  }
+
+  for (const baseUrl of urls) {
+    try {
+      const url = `${baseUrl}?_t=${Date.now()}`;
+      const headers = {};
+      if (savedEtag) {
+        headers['If-None-Match'] = savedEtag;
+      }
+      const res = await fetch(url, { headers, cache: 'no-cache' });
+
+      if (res.status === 304) {
+        return { notModified: true, year };
+      }
+      if (!res.ok) continue;
+
+      const newEtag = res.headers.get('etag');
+      const data = await res.json();
+      if (data && Array.isArray(data.items)) {
+        if (newEtag) data._newEtag = newEtag;
+        return data;
+      }
+    } catch (_e) {
+      // 다음 엔드포인트 시도
+    }
+  }
+  return null;
+}
+
+// 특정 연도 스케줄이 로컬에 최신 상태로 존재하도록 보장 (미로드 시 온디맨드 fetch 후 병합)
+async function ensureScheduleYearLoaded(year, force = false, fallbackFullIfMissing = false) {
+  const yr = Number(year);
+  if (!Number.isInteger(yr)) return { success: false, reason: 'invalid_year' };
+
+  const flightKey = `${yr}:${force ? '1' : '0'}`;
+  if (inFlightYearFetches.has(flightKey)) {
+    return inFlightYearFetches.get(flightKey);
+  }
+
+  const task = (async () => {
+    const local = (await safeStorageGet([
+      'schedulesByYear',
+      'scheduleYearEtags',
+      'scheduleYearVersions',
+      'activeSchedules',
+      'schedulesMasterUpdatedAt'
+    ])) || {};
+
+    const schedulesByYear = (local.schedulesByYear && typeof local.schedulesByYear === 'object')
+      ? { ...local.schedulesByYear }
+      : {};
+    const scheduleYearEtags = (local.scheduleYearEtags && typeof local.scheduleYearEtags === 'object')
+      ? { ...local.scheduleYearEtags }
+      : {};
+    const scheduleYearVersions = (local.scheduleYearVersions && typeof local.scheduleYearVersions === 'object')
+      ? { ...local.scheduleYearVersions }
+      : {};
+    const masterVer = local.schedulesMasterUpdatedAt || null;
+
+    const hasCachedArray = Array.isArray(schedulesByYear[yr]);
+    if (!force && hasCachedArray && scheduleYearVersions[yr] === masterVer) {
+      return { success: true, cached: true, year: yr };
+    }
+
+    const effectiveForce = Boolean(force || !hasCachedArray);
+    const result = await fetchYearSchedules(yr, effectiveForce);
+    if (result && result.notModified && hasCachedArray) {
+      scheduleYearVersions[yr] = masterVer;
+      await safeStorageSet({ scheduleYearVersions });
+      return { success: true, notModified: true, year: yr };
+    }
+
+    if (result && Array.isArray(result.items)) {
+      schedulesByYear[yr] = result.items;
+      scheduleYearVersions[yr] = masterVer;
+      if (result._newEtag) {
+        scheduleYearEtags[String(yr)] = result._newEtag;
+      }
+      const merged = mergeYearSchedules(schedulesByYear, local.activeSchedules || []);
+      await safeStorageSet({
+        schedulesByYear,
+        scheduleYearVersions,
+        scheduleYearEtags,
+        blipSchedules: merged
+      });
+      return { success: true, year: yr, count: result.items.length };
+    }
+
+    if (fallbackFullIfMissing) {
+      const legacy = await fetchMasterSchedules(force);
+      if (legacy && !legacy.notModified && Array.isArray(legacy.items) && legacy.items.length > 0) {
+        const updatePayload = {
+          blipSchedules: legacy.items,
+          schedulesMasterUpdatedAt: masterVer
+        };
+        if (legacy._newEtag) updatePayload.centralSchedulesEtag = legacy._newEtag;
+        await safeStorageSet(updatePayload);
+        return { success: true, fallback: 'full', count: legacy.items.length };
+      }
+    }
+
+    return { success: false, year: yr };
+  })();
+
+  inFlightYearFetches.set(flightKey, task);
+  try {
+    return await task;
+  } finally {
+    inFlightYearFetches.delete(flightKey);
+  }
+}
+
+// 2계층 폴백: 전체 마스터 스케줄 아카이브 다운로드 (연도 파일 미지원 시 전환기 폴백)
 async function fetchMasterSchedules(force = false) {
   let savedEtag = null;
   if (!force) {
@@ -829,6 +926,7 @@ async function applyCentralDataToStorage(data, force = false) {
   }
 
   const activeSchedules = data.schedules?.activeItems || data.schedules?.items || [];
+  const availableYears = Array.isArray(data.schedules?.availableYears) ? data.schedules.availableYears : [];
   const masterUpdatedAt = data.schedules?.masterUpdatedAt || data.updatedAt || null;
 
   const storagePayload = {
@@ -839,6 +937,7 @@ async function applyCentralDataToStorage(data, force = false) {
     isLiveStreaming: isLive,
     liveVideoInfo: liveInfo,
     activeSchedules: activeSchedules,
+    availableScheduleYears: availableYears,
     xFeeds: data.sns?.x || [],
     instaFeeds: data.sns?.instagram || [],
     tiktokFeeds: data.sns?.tiktok || [],
@@ -893,31 +992,39 @@ async function applyCentralDataToStorage(data, force = false) {
   }
 
   if (needMasterSync) {
-    fetchMasterSchedules().then(result => {
-      if (result && !result.notModified && Array.isArray(result.items) && result.items.length > 0) {
-        const updatePayload = {
-          blipSchedules: result.items,
-          schedulesMasterUpdatedAt: masterUpdatedAt
-        };
-        if (result._newEtag) {
-          updatePayload.centralSchedulesEtag = result._newEtag;
-        }
-        safeStorageSet(updatePayload);
-        checkUpcomingScheduleAlerts(result.items);
-        checkDailyScheduleNotification(result.items);
+    const currentYear = new Date().getFullYear();
+    const targetYear = availableYears.length > 0
+      ? (availableYears.includes(currentYear) ? currentYear : availableYears[availableYears.length - 1])
+      : currentYear;
+
+    // 마스터 갱신 시 타 연도 캐시 버전 및 ETag 무효화 후 현재 연도만 즉시 로드
+    storagePayload.schedulesMasterUpdatedAt = masterUpdatedAt;
+    storagePayload.schedulesByYear = {};
+    storagePayload.scheduleYearVersions = {};
+    storagePayload.scheduleYearEtags = {};
+    if (!local.blipSchedules || local.blipSchedules.length === 0) {
+      storagePayload.blipSchedules = activeSchedules;
+    }
+    await safeStorageSet(storagePayload);
+
+    ensureScheduleYearLoaded(targetYear, true, true).then(async () => {
+      const updated = (await safeStorageGet(['blipSchedules'])) || {};
+      const list = updated.blipSchedules || activeSchedules;
+      if (list.length > 0) {
+        checkUpcomingScheduleAlerts(list);
+        checkDailyScheduleNotification(list);
       }
     });
   } else {
     const currentList = local.blipSchedules || activeSchedules;
     checkUpcomingScheduleAlerts(currentList);
     checkDailyScheduleNotification(currentList);
-  }
 
-  if (!local.blipSchedules || local.blipSchedules.length === 0) {
-    storagePayload.blipSchedules = activeSchedules;
+    if (!local.blipSchedules || local.blipSchedules.length === 0) {
+      storagePayload.blipSchedules = activeSchedules;
+    }
+    await safeStorageSet(storagePayload);
   }
-
-  await safeStorageSet(storagePayload);
 
   // 신규 VOD 업로드 알림 검사
   if (latestVideos.length > 0) {
@@ -931,9 +1038,6 @@ async function applyCentralDataToStorage(data, force = false) {
 
   return true;
 }
-
-let lastBackgroundRefreshTime = 0;
-let backgroundRefreshPromise = null;
 
 async function executeAllBackgroundRefreshes(force = false) {
   if (backgroundRefreshPromise) {
@@ -969,7 +1073,7 @@ async function executeAllBackgroundRefreshes(force = false) {
             lastBackgroundRefreshTime = Date.now();
             console.log("⚡ [Central Hub] 중앙 데이터 허브에서 최신 데이터 즉시 동기화 완료!", {
               updatedAt: centralData.updatedAt,
-              schedules: centralData.schedules?.totalCount
+              schedules: centralData.schedules?.activeCount ?? centralData.schedules?.totalMasterCount
             });
             return;
           }
@@ -1048,92 +1152,22 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
-  if (request.action === "getActualCookies") {
-    const targetUrl = request.url || "https://artist.mnetplus.world";
-    const targetHostname = new URL(targetUrl).hostname;
-
-    chrome.cookies.getAll({ domain: targetHostname }, (cookies) => {
-      sendResponse({ cookies: cookies });
-    });
-    return true;
-  }
-
-  if (request.action === "setCookie") {
-    const cookie = request.cookie;
-    chrome.cookies.set({
-      url: cookie.url || `https://${cookie.domain ? cookie.domain.replace(/^\./, "") : "artist.mnetplus.world"}${cookie.path || "/"}`,
-      name: cookie.name,
-      value: cookie.value,
-      domain: cookie.domain,
-      path: cookie.path || "/",
-      secure: cookie.secure,
-      sameSite: cookie.sameSite || "no_restriction",
-      httpOnly: cookie.httpOnly,
-      expirationDate: cookie.expirationDate,
-      storeId: cookie.storeId
-    }).then((result) => {
-      sendResponse({ ok: true, cookie: result });
-    }).catch((error) => {
-      sendResponse({ ok: false, error: error.message });
-    });
-    return true;
-  }
-
-  if (request.action === "syncCookies") {
-    const targetUrl = request.targetUrl || "https://artist.mnetplus.world";
-    const targetHostname = new URL(targetUrl).hostname;
-
-    Promise.all((request.cookies || []).map((cookie) => {
-      const cookieUrl = `https://${targetHostname}${cookie.path || "/"}`;
-      return chrome.cookies.set({
-        url: cookieUrl,
-        name: cookie.name,
-        value: cookie.value,
-        domain: cookie.domain || targetHostname,
-        path: cookie.path || "/",
-        secure: cookie.secure,
-        sameSite: cookie.sameSite || "no_restriction",
-        httpOnly: cookie.httpOnly,
-        expirationDate: cookie.expirationDate,
-        storeId: cookie.storeId
-      }).catch((error) => {
-        console.warn("쿠키 설정 실패:", cookie.name, error.message);
-        return null;
-      });
-    })).then(() => {
-      sendResponse({ ok: true });
-    }).catch((error) => {
-      sendResponse({ ok: false, error: error.message });
-    });
-    return true;
-  }
-
-  if (request.action === "persistResponseCookies") {
-    const cookies = Array.isArray(request.cookies) ? request.cookies : [];
-    Promise.all(cookies.map((cookie) => {
-      const cookieUrl = cookie.url || `https://${cookie.domain ? cookie.domain.replace(/^\./, "") : "artist.mnetplus.world"}${cookie.path || "/"}`;
-      return chrome.cookies.set({
-        url: cookieUrl,
-        name: cookie.name,
-        value: cookie.value,
-        domain: cookie.domain,
-        path: cookie.path || "/",
-        secure: cookie.secure,
-        sameSite: cookie.sameSite || "no_restriction",
-        httpOnly: cookie.httpOnly,
-        expirationDate: cookie.expirationDate,
-        storeId: cookie.storeId
-      }).catch((error) => {
-        console.warn("응답 쿠키 저장 실패:", cookie.name, error.message);
-        return null;
-      });
-    })).then(() => {
-      sendResponse({ ok: true });
-    }).catch((error) => {
-      sendResponse({ ok: false, error: error.message });
+  if (request.action === "ENSURE_SCHEDULE_YEAR") {
+    ensureScheduleYearLoaded(Number(request.year), Boolean(request.force), true).then((res) => {
+      sendResponse(res);
+    }).catch(err => {
+      sendResponse({ success: false, error: String(err) });
     });
     return true;
   }
 });
 
-export { sendNotification, checkUpcomingScheduleAlerts, checkDailyScheduleNotification, executeAllBackgroundRefreshes };
+export {
+  sendNotification,
+  checkUpcomingScheduleAlerts,
+  checkDailyScheduleNotification,
+  executeAllBackgroundRefreshes,
+  ensureScheduleYearLoaded,
+  applyCentralDataToStorage,
+  isVideoScheduleItem
+};

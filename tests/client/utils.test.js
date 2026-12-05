@@ -9,7 +9,8 @@ import {
   decodeHtmlEntities,
   cleanDisplayTitle,
   cleanScheduleText,
-  getTimeAgo
+  getTimeAgo,
+  resolveMediaIdToUrl
 } from '../../remine-helper/common/modules/utils.js';
 
 export async function run() {
@@ -89,6 +90,36 @@ export async function run() {
     assert.strictEqual(getTimeAgo(null), '');
     const nowIso = new Date().toISOString();
     assert.strictEqual(getTimeAgo(nowIso), '방금 전');
+  });
+
+  // 8. resolveMediaIdToUrl 검증 (ADR-0003 미디어 ID 표준 복원)
+  runner.test('resolveMediaIdToUrl: yt/ig/x/tt 미디어 토큰을 정규 URL로 복원', () => {
+    assert.strictEqual(
+      resolveMediaIdToUrl('yt:dQw4w9WgXcQ'),
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
+    );
+    assert.strictEqual(
+      resolveMediaIdToUrl('yt:dQw4w9WgXcQ?t=30s'),
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=30s'
+    );
+    assert.strictEqual(
+      resolveMediaIdToUrl('ig:DcyH0jMH0c1'),
+      'https://www.instagram.com/p/DcyH0jMH0c1/'
+    );
+    assert.strictEqual(
+      resolveMediaIdToUrl('x:183624021234567890'),
+      'https://x.com/i/status/183624021234567890'
+    );
+    assert.strictEqual(
+      resolveMediaIdToUrl('tt:@rescene_official/video/7400000000000000001'),
+      'https://www.tiktok.com/@rescene_official/video/7400000000000000001'
+    );
+    assert.strictEqual(
+      resolveMediaIdToUrl('https://example.com/live'),
+      'https://example.com/live'
+    );
+    assert.strictEqual(resolveMediaIdToUrl(''), '');
+    assert.strictEqual(resolveMediaIdToUrl(null), '');
   });
 
   return runner.summary();

@@ -14,7 +14,6 @@ import {
   initTabEngine,
   initCalendarManager,
   initAppStorageData,
-  filterAndDeduplicateSchedules,
   initScheduleModal,
   initSettingsModal,
   parseUserSettings,
@@ -28,57 +27,9 @@ import {
   renderShortsList,
   pauseAllShortsVideos,
   pauseAllTiktokEmbeds,
-  parseSafeDate
+  getMicroCache,
+  setMicroCache
 } from './common/common.js';
-
-// --- 경량 마이크로 캐시 (Micro-SWR Cache: 5KB 미만으로 0.1ms 즉시 파싱) ---
-const MICRO_CACHE_KEY = '__remine_micro_cache__';
-
-function getMicroCache() {
-  try {
-    const raw = localStorage.getItem(MICRO_CACHE_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch (e) {
-    return null;
-  }
-}
-
-function getRelevantSchedulesForCache(schedules) {
-  if (!Array.isArray(schedules) || schedules.length === 0) return [];
-  const clean = filterAndDeduplicateSchedules(schedules);
-  const now = new Date().getTime();
-  const sorted = [...clean].sort((a, b) => {
-    const dA = parseSafeDate(a.startTime || a.date);
-    const dB = parseSafeDate(b.startTime || b.date);
-    const tA = dA ? dA.getTime() : 0;
-    const tB = dB ? dB.getTime() : 0;
-    return tA - tB;
-  });
-  let nextIdx = sorted.findIndex(item => {
-    const d = parseSafeDate(item.startTime || item.date);
-    return d ? d.getTime() >= now : false;
-  });
-  if (nextIdx === -1) nextIdx = Math.max(0, sorted.length - 15);
-  const start = Math.max(0, nextIdx - 5);
-  const end = Math.min(sorted.length, start + 30);
-  return sorted.slice(start, end);
-}
-
-function setMicroCache(data) {
-  try {
-    if (!data) return;
-    const micro = {
-      userSettings: data.userSettings,
-      latestVideos: (data.latestVideos || []).slice(0, 6),
-      officialPlaylistVideos: (data.officialPlaylistVideos || []).slice(0, 6),
-      woniVideos: (data.woniVideos || []).slice(0, 6),
-      blipSchedules: getRelevantSchedulesForCache(data.blipSchedules),
-      isLive: data.isLive,
-      channelOrder: data.channelOrder
-    };
-    localStorage.setItem(MICRO_CACHE_KEY, JSON.stringify(micro));
-  } catch (e) {}
-}
 
 document.addEventListener('DOMContentLoaded', () => {
   const sidebarMount = document.getElementById('sidebarMount');
@@ -137,9 +88,16 @@ document.addEventListener('DOMContentLoaded', () => {
       prevBtnId: 'spPrevMonthBtn',
       nextBtnId: 'spNextMonthBtn'
     });
-    const schedSource = (fullStorageData && fullStorageData.blipSchedules) || (microCache && microCache.blipSchedules);
+    const schedSource = (fullStorageData && (fullStorageData.blipSchedules || fullStorageData.activeSchedules)) || (microCache && microCache.blipSchedules);
+    if (fullStorageData) {
+      const avail = Array.isArray(fullStorageData.availableScheduleYears) ? fullStorageData.availableScheduleYears : [];
+      const loaded = fullStorageData.schedulesByYear && typeof fullStorageData.schedulesByYear === 'object'
+        ? Object.keys(fullStorageData.schedulesByYear).map(Number).filter(Number.isInteger)
+        : [];
+      calendarManager.setAvailableYears(avail, loaded);
+    }
     if (schedSource) {
-      calendarManager.setSchedules(filterAndDeduplicateSchedules(schedSource));
+      calendarManager.setSchedules(schedSource.filter(Boolean));
     }
     return calendarManager;
   }
@@ -195,8 +153,10 @@ document.addEventListener('DOMContentLoaded', () => {
               woniListId: 'woniYoutubeList',
               scheduleListId: 'scheduleList',
               cachedData: effectiveStorage,
-              onSchedulesLoaded: (schedules) => {
-                ensureCalendarManager().setSchedules(schedules);
+              onSchedulesLoaded: (schedules, meta = {}) => {
+                const mgr = ensureCalendarManager();
+                mgr.setAvailableYears(meta.availableYears || [], meta.loadedYears || []);
+                mgr.setSchedules(schedules);
               }
             });
           }
@@ -212,8 +172,10 @@ document.addEventListener('DOMContentLoaded', () => {
             woniListId: 'woniYoutubeList',
             scheduleListId: 'scheduleList',
             cachedData: effectiveStorage,
-            onSchedulesLoaded: (schedules) => {
-              ensureCalendarManager().setSchedules(schedules);
+            onSchedulesLoaded: (schedules, meta = {}) => {
+              const mgr = ensureCalendarManager();
+              mgr.setAvailableYears(meta.availableYears || [], meta.loadedYears || []);
+              mgr.setSchedules(schedules);
             }
           });
         }
@@ -324,6 +286,9 @@ document.addEventListener('DOMContentLoaded', () => {
           'officialPlaylistVideos',
           'woniVideos',
           'blipSchedules',
+          'activeSchedules',
+          'availableScheduleYears',
+          'schedulesByYear',
           'isLive',
           'isLiveStreaming',
           'liveVideoInfo',
@@ -380,8 +345,10 @@ document.addEventListener('DOMContentLoaded', () => {
               woniListId: 'woniYoutubeList',
               scheduleListId: 'scheduleList',
               cachedData: res,
-              onSchedulesLoaded: (schedules) => {
-                ensureCalendarManager().setSchedules(schedules);
+              onSchedulesLoaded: (schedules, meta = {}) => {
+                const mgr = ensureCalendarManager();
+                mgr.setAvailableYears(meta.availableYears || [], meta.loadedYears || []);
+                mgr.setSchedules(schedules);
               }
             });
           }

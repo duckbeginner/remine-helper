@@ -169,3 +169,38 @@ export function getTimeAgo(dateString) {
   if (diffDay < 365) return `${Math.floor(diffDay / 30)}개월 전`;
   return `${Math.floor(diffDay / 365)}년 전`;
 }
+
+/**
+ * 8. ADR-0003 미디어 식별자(mediaIds) 표준 URL 복원
+ *
+ * @param {string} mediaId
+ * @returns {string}
+ */
+export function resolveMediaIdToUrl(mediaId) {
+  if (!mediaId || typeof mediaId !== 'string') return '';
+  const trimmed = mediaId.trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+
+  if (trimmed.startsWith('yt:')) {
+    const rest = trimmed.slice(3);
+    const [videoId, query] = rest.split('?');
+    if (!videoId) return '';
+    return query
+      ? `https://www.youtube.com/watch?v=${videoId}&${query}`
+      : `https://www.youtube.com/watch?v=${videoId}`;
+  }
+  if (trimmed.startsWith('ig:')) {
+    const shortcode = trimmed.slice(3).replace(/^\/+|\/+$/g, '');
+    return shortcode ? `https://www.instagram.com/p/${shortcode}/` : '';
+  }
+  if (trimmed.startsWith('x:')) {
+    const statusId = trimmed.slice(2).trim();
+    return statusId ? `https://x.com/i/status/${statusId}` : '';
+  }
+  if (trimmed.startsWith('tt:')) {
+    const pathPart = trimmed.slice(3).replace(/^\/+/, '');
+    return pathPart ? `https://www.tiktok.com/${pathPart}` : '';
+  }
+  return '';
+}

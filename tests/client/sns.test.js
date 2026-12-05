@@ -1,44 +1,81 @@
 // tests/client/sns.test.js
-// SNS 임베드 정규식 및 ID 추출 단위 테스트
+// SNS 임베드 렌더러(sns-embeds.js) 실제 프로덕션 모듈 직접 검증
 
 import { TestRunner, assert } from '../test-helper.js';
 
 export async function run() {
-  const runner = new TestRunner('Client - SNS Embeds Module');
+  const runner = new TestRunner('Client - SNS Embeds Module (Production Direct)');
   runner.run();
 
-  // 1. Instagram 링크 파싱
-  runner.test('Instagram Regex: 포스트(/p/) 및 릴스(/reel/, /reels/) shortcode 정확 추출', () => {
-    const postUrl = 'https://www.instagram.com/p/C_abc123XYZ/?igsh=MWx123';
-    const reelUrl = 'https://www.instagram.com/reel/D_xyz987ABC/#comments';
-    const reelsUrl = 'https://www.instagram.com/reels/E_lmn456OPQ/';
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
 
-    const regex = /\/(p|reel|reels)\/([^/?#]+)/i;
-
-    const mPost = postUrl.match(regex);
-    assert.strictEqual(mPost[1].toLowerCase(), 'p');
-    assert.strictEqual(mPost[2], 'C_abc123XYZ');
-
-    const mReel = reelUrl.match(regex);
-    assert.strictEqual(mReel[1].toLowerCase(), 'reel');
-    assert.strictEqual(mReel[2], 'D_xyz987ABC');
-
-    const mReels = reelsUrl.match(regex);
-    assert.strictEqual(mReels[1].toLowerCase(), 'reels');
-    assert.strictEqual(mReels[2], 'E_lmn456OPQ');
+  const makeMockEl = (tag = 'div') => ({
+    tagName: tag.toUpperCase(),
+    className: '',
+    innerHTML: '',
+    dataset: {},
+    children: [],
+    style: {},
+    setAttribute() {},
+    appendChild(child) {
+      if (child && child.children && child.tagName === 'FRAGMENT') {
+        this.children.push(...child.children);
+      } else {
+        this.children.push(child);
+      }
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+    closest() { return null; }
   });
 
-  // 2. TikTok 링크 파싱
-  runner.test('TikTok Regex: 웹/모바일 틱톡 URL에서 비디오 숫자 ID 추출', () => {
-    const tiktokUrl = 'https://www.tiktok.com/@rescene_official/video/7412345678901234567?lang=ko-KR';
-    const m = tiktokUrl.match(/\/video\/(\d+)/i);
-    assert(m !== null);
-    assert.strictEqual(m[1], '7412345678901234567');
-  });
+  globalThis.document = {
+    createElement: (tag) => makeMockEl(tag),
+    createDocumentFragment: () => makeMockEl('fragment')
+  };
+  globalThis.window = { addEventListener() {} };
+
+  try {
+    const { renderInstaEmbeds, renderTiktokEmbeds } = await import('../../remine-helper/common/modules/sns-embeds.js');
+
+    runner.test('renderInstaEmbeds: 포스트(/p/) 및 릴스(/reel/, /reels/) 중복 shortcode 제거 및 iframe 생성', () => {
+      const container = makeMockEl('div');
+      renderInstaEmbeds(container, [
+        { link: 'https://www.instagram.com/p/C_abc123XYZ/?igsh=1' },
+        { link: 'https://www.instagram.com/p/C_abc123XYZ/' },
+        { link: 'https://www.instagram.com/reel/D_xyz987ABC/' },
+        { link: 'https://www.instagram.com/reels/E_lmn456OPQ/' }
+      ], true);
+
+      assert.strictEqual(container.children.length, 3, '중복 shortcode 1건 제거 후 3개 iframe wrapper 생성');
+      assert(container.children[0].innerHTML.includes('instagram.com/p/C_abc123XYZ/embed/captioned/?theme=dark'));
+      assert(container.children[1].innerHTML.includes('instagram.com/reel/D_xyz987ABC/embed/captioned/?theme=dark'));
+      assert(container.children[2].innerHTML.includes('instagram.com/reels/E_lmn456OPQ/embed/captioned/?theme=dark'));
+    });
+
+    runner.test('renderTiktokEmbeds: 비디오 ID 기반 중복 제거 및 틱톡 카드 생성', () => {
+      const container = makeMockEl('div');
+      renderTiktokEmbeds(container, [
+        { id: '7412345678901234567', thumb: 'https://example.com/t.jpg', title: '틱톡1' },
+        { id: '7412345678901234567', thumb: 'https://example.com/t.jpg', title: '중복' }
+      ], false);
+
+      assert.strictEqual(container.children.length, 1);
+      assert(container.children[0].innerHTML.includes('틱톡1'));
+      assert.strictEqual(container.children[0].dataset.videoId, '7412345678901234567');
+    });
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
 
   return runner.summary();
 }
 
 if (process.argv[1] && process.argv[1].endsWith('sns.test.js')) {
-  run();
+  run().then(res => {
+    if (!res.isSuccess) process.exit(1);
+  });
 }

@@ -3,7 +3,9 @@
 
 import { TestRunner, assert } from '../test-helper.js';
 import {
-  filterAndDeduplicateSchedules,
+  mergeYearSchedules,
+  getAdjacentUnloadedYear,
+  buildYearScheduleUrls,
   getMemberDisplayName,
   getMemberAvatarUrl,
   updateDynamicMetadata
@@ -75,43 +77,36 @@ export async function run() {
     assert.strictEqual(emptyAvatar, fallback);
   });
 
-  // 2. filterAndDeduplicateSchedules (순수 뷰어 무손실 보존 및 중복 제거)
-  runner.test('filterAndDeduplicateSchedules: 고유 ID 기반 중복 제거 및 무손실 보존', () => {
-    // 다양한 소스(blip, mnet, youtube, custom)와 노이즈(쇼츠, 태그)가 섞인 데이터셋
-    const rawItems = [
-      { id: 'sched_src_a_001', title: 'Event Alpha', startTime: '2026-09-15T17:00:00+09:00' },
-      { id: 'sched_src_a_001', title: 'Event Alpha (Duplicated)', startTime: '2026-09-15T17:00:00+09:00' }, // ID 중복 -> 1건만 유지
-      { id: 'sched_src_b_002', title: 'Broadcast Beta', startTime: '2026-09-15T18:00:00+09:00', message: 'Contains shorts: https://youtube.com/shorts/test_id' },
-      { id: 'sched_src_c_003', title: 'Live Stream Gamma', startTime: '2026-09-16T12:00:00+09:00', message: '@official_tag #hashtag' },
-      { id: 'sched_src_d_004', title: 'Festival Delta', startTime: '2026-09-17T14:00:00+09:00' }
+  // 2. mergeYearSchedules & 연도별 지연 로드 헬퍼 검증
+  runner.test('mergeYearSchedules: 고유 ID 기반 중복 제거 및 다중 소스 무손실 병합', () => {
+    const byYear = {
+      2026: [
+        { id: 'sched_src_a_001', title: 'Event Alpha', startTime: '2026-09-15T17:00:00+09:00' },
+        { id: 'sched_src_b_002', title: 'Broadcast Beta', startTime: '2026-09-15T18:00:00+09:00', message: 'Contains shorts: https://youtube.com/shorts/test_id' },
+        { id: 'sched_src_c_003', title: 'Live Stream Gamma', startTime: '2026-09-16T12:00:00+09:00', message: '@official_tag #hashtag' },
+        { id: 'sched_src_d_004', title: 'Festival Delta', startTime: '2026-09-17T14:00:00+09:00' }
+      ]
+    };
+    const active = [
+      { id: 'sched_src_a_001', title: 'Event Alpha (Active)', startTime: '2026-09-15T17:00:00+09:00' }
     ];
 
-    const result = filterAndDeduplicateSchedules(rawItems);
-    assert.strictEqual(result.length, 4, '동일 ID 1건만 제거되고 나머지 4건은 온전히 보존되어야 함');
+    const result = mergeYearSchedules(byYear, active);
+    assert.strictEqual(result.length, 4, '동일 ID 1건만 병합되고 나머지 4건은 온전히 보존되어야 함');
     assert.strictEqual(result[0].id, 'sched_src_a_001');
-    assert.strictEqual(result[1].id, 'sched_src_b_002');
-    assert.strictEqual(result[2].id, 'sched_src_c_003');
-    assert.strictEqual(result[3].id, 'sched_src_d_004');
+    assert.strictEqual(result[0].title, 'Event Alpha', '연도 아카이브 엔트리가 activeItems보다 우선 보존되어야 함');
   });
 
-  runner.test('filterAndDeduplicateSchedules: 다양한 접두사(custom/manual/legacy/external) 및 미디어 링크 포함 일정 100% 보존', () => {
-    const testCases = [
-      { id: `custom_${Date.now()}_a1`, title: 'Manual Festival Entry', startTime: '2026-10-01T00:00:00+09:00', message: 'https://www.youtube.com/shorts/sample1' },
-      { id: `blip_${Date.now()}_b2`, title: 'Official Broadcast Entry', startTime: '2026-10-02T10:00:00+09:00', message: 'https://youtube.com/watch?v=sample2' },
-      { id: `mnet_${Date.now()}_c3`, title: 'Community Post Entry', startTime: '2026-10-03T15:00:00+09:00', message: 'https://instagram.com/p/sample3' }
-    ];
-
-    const result = filterAndDeduplicateSchedules(testCases);
-    assert.strictEqual(result.length, testCases.length, '모든 소스의 일정이 클라이언트에서 누락 없이 100% 보존되어야 함');
-    testCases.forEach((tc, idx) => {
-      assert.strictEqual(result[idx].id, tc.id);
-      assert.strictEqual(result[idx].title, tc.title);
-    });
+  runner.test('buildYearScheduleUrls & getAdjacentUnloadedYear: 연도별 URL 및 경계 탐색 검증', () => {
+    const urls = buildYearScheduleUrls(2026);
+    assert(urls.length === 2 && urls[0].endsWith('/schedules-2026.json'));
+    assert.strictEqual(getAdjacentUnloadedYear('past', [2026], [2025, 2026], 2026), 2025);
+    assert.strictEqual(getAdjacentUnloadedYear('future', [2026], [2025, 2026], 2026), null);
   });
 
-  runner.test('filterAndDeduplicateSchedules: 빈 배열 및 비정상 입력 방어', () => {
-    assert.deepStrictEqual(filterAndDeduplicateSchedules(null), []);
-    assert.deepStrictEqual(filterAndDeduplicateSchedules([]), []);
+  runner.test('mergeYearSchedules: 빈 입력 및 비정상 입력 방어', () => {
+    assert.deepStrictEqual(mergeYearSchedules(null, null), []);
+    assert.deepStrictEqual(mergeYearSchedules({}, []), []);
   });
 
   return runner.summary();

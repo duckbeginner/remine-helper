@@ -23,11 +23,12 @@ export async function run() {
     assert(bgContent.includes('safeStorageSet') || bgContent.includes('setStorage'), 'background.js에 안전한 스토리지 저장 래퍼 함수(safeStorageSet/setStorage)가 정의되어야 합니다.');
   });
 
-  await runner.testAsync('WebRequest urls Filter Guard: onBeforeSendHeaders 등록 시 빈 배열(urls: []) 전달 차단 가드 확인', async () => {
+  await runner.testAsync('WebRequest urls Filter Guard: onBeforeSendHeaders 미사용 제거 또는 빈 배열 차단 가드 확인', async () => {
     assert(
+      !bgContent.includes('onBeforeSendHeaders') ||
       bgContent.includes('uaPatterns.length > 0') ||
       bgContent.includes('USER_AGENT_RULES.length > 0'),
-      'onBeforeSendHeaders 등록부에 uaPatterns.length > 0 또는 USER_AGENT_RULES.length > 0 가드가 있어야 합니다.'
+      'onBeforeSendHeaders가 제거되었거나 uaPatterns.length > 0 가드가 있어야 합니다.'
     );
   });
 

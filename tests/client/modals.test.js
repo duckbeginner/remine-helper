@@ -6,7 +6,8 @@ import {
   parseUserSettings,
   decodeHtmlEntities,
   linkifyMessage,
-  parseMediaEmbeds
+  parseMediaEmbeds,
+  collectScheduleMediaSources
 } from '../../remine-helper/common/modules/modals.js';
 import { DEFAULT_USER_SETTINGS } from '../../remine-helper/constants.js';
 
@@ -71,6 +72,21 @@ export async function run() {
     // 중복 제거되어 1회만 임베드 생성되는지 확인
     const count = (html.match(/dQw4w9WgXcQ/g) || []).length;
     assert(count > 0);
+  });
+
+  // 5. collectScheduleMediaSources: mediaIds 토큰 배열에서 미디어 임베드 복원
+  runner.test('collectScheduleMediaSources: mediaIds 토큰(yt/ig/x/tt)을 임베드 URL로 복원', () => {
+    const sources = collectScheduleMediaSources({
+      source: 'blip',
+      detail: '공식 일정 안내',
+      mediaIds: ['yt:dQw4w9WgXcQ', 'ig:DcyH0jMH0c1']
+    });
+    assert(sources.includes('https://www.youtube.com/watch?v=dQw4w9WgXcQ'));
+    assert(sources.includes('https://www.instagram.com/p/DcyH0jMH0c1/'));
+
+    const html = parseMediaEmbeds(sources, false);
+    assert(html.includes('data-video-id="dQw4w9WgXcQ"'));
+    assert(html.includes('instagram.com/p/DcyH0jMH0c1/embed'));
   });
 
   return runner.summary();
