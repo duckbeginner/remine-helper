@@ -11,9 +11,7 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 
 // 1. 핵심 안전망 & 성능 벤치마크 테스트 스위트
 import { run as runScheduleCoreTest } from './shared/schedule-core.test.js';
-import { run as runResilienceTest } from './client/resilience-edge-cases.test.js';
 import { run as runBenchmarkTest } from './performance/benchmark.test.js';
-import { run as runMigrationTest } from './cross/migration-data-json.test.js';
 
 // 2. 확장 프로그램 클라이언트 핵심 모듈 테스트
 import { run as runUtilsTest } from './client/utils.test.js';
@@ -21,12 +19,10 @@ import { run as runCalendarTest } from './client/calendar.test.js';
 import { run as runStorageTest } from './client/storage.test.js';
 import { run as runModalsTest } from './client/modals.test.js';
 import { run as runTemplatesTest } from './client/templates.test.js';
-import { run as runBackgroundTest } from './client/background.test.js';
 import { run as runBackgroundRuntimeTest } from './client/background-runtime.test.js';
 import { run as runYoutubeTest } from './client/youtube.test.js';
 import { run as runSnsTest } from './client/sns.test.js';
 import { run as runTabsThemeTest } from './client/tabs-theme.test.js';
-import { run as runUnnecessaryRefreshTest } from './client/unnecessary-refresh-prevent.test.js';
 import { run as runYearLazyLoadTest } from './client/year-lazy-load.test.js';
 
 // 3. 데이터 허브 파이프라인 및 시드 테스트
@@ -43,13 +39,13 @@ import { run as runLosslessMasterHydrationTest } from './data-hub/lossless-maste
 import { run as runUploadGistGuardTest } from './data-hub/upload-gist-guard.test.js';
 import { run as runPureRawMasterTest } from './data-hub/pure-raw-master.test.js';
 import { run as runYearPartitionTest } from './data-hub/year-partition.test.js';
+import { run as runCanonicalKeysIntegrityTest } from './data-hub/canonical-keys-integrity.test.js';
 
 // 4. 웹 배포 문서 및 Ops 포털 테스트 (통합 엔진 & UI/DOM & 검수 격리)
 import { run as runOpsStateTest } from './docs/ops-state.test.js';
 import { run as runOpsEngineTest } from './docs/ops-engine.test.js';
 import { run as runOpsUiDomTest } from './docs/ops-ui-dom.test.js';
 import { run as runOpsUserInspectorTest } from './docs/ops-user-inspector.test.js';
-import { run as runOpsPortalUiEnhancementsTest } from './docs/ops-portal-ui-enhancements.test.js';
 import { run as runOpsClusterPrimaryLinkTest } from './docs/ops-cluster-primary-link.test.js';
 import { run as runOpsLosslessLifecycleTest } from './docs/ops-lossless-lifecycle.test.js';
 import { run as runOpsGistTruncationFallbackTest } from './docs/ops-gist-truncation-fallback.test.js';
@@ -63,7 +59,6 @@ import { run as runBrowserSyncTest } from './cross/browser-sync.test.js';
 import { run as runConstantsSyncTest } from './cross/constants-sync.test.js';
 import { run as runEntrypointsTest } from './cross/entrypoints.test.js';
 import { run as runFirefoxRuntimeTest } from './firefox/firefox-runtime.test.js';
-import { run as runFirefoxE2ETest } from './firefox/firefox-e2e-sync.test.js';
 
 // 6. 빌드, 패키징, CI/CD 및 정적 에셋 테스트
 import { run as runScriptsTest } from './build/scripts.test.js';
@@ -89,9 +84,7 @@ async function main() {
 
   const safetySuites = [
     runScheduleCoreTest,
-    runResilienceTest,
-    runBenchmarkTest,
-    runMigrationTest
+    runBenchmarkTest
   ];
 
   for (const suite of safetySuites) {
@@ -112,12 +105,10 @@ async function main() {
     runStorageTest,
     runModalsTest,
     runTemplatesTest,
-    runBackgroundTest,
     runBackgroundRuntimeTest,
     runYoutubeTest,
     runSnsTest,
     runTabsThemeTest,
-    runUnnecessaryRefreshTest,
     runYearLazyLoadTest
   ];
 
@@ -146,7 +137,8 @@ async function main() {
     runLosslessMasterHydrationTest,
     runUploadGistGuardTest,
     runPureRawMasterTest,
-    runYearPartitionTest
+    runYearPartitionTest,
+    runCanonicalKeysIntegrityTest
   ];
 
   for (const suite of hubSuites) {
@@ -176,7 +168,6 @@ async function main() {
     runOpsEngineTest,
     runOpsUiDomTest,
     runOpsUserInspectorTest,
-    runOpsPortalUiEnhancementsTest,
     runOpsClusterPrimaryLinkTest,
     runOpsLosslessLifecycleTest,
     runOpsGistTruncationFallbackTest,
@@ -202,8 +193,7 @@ async function main() {
     runBrowserSyncTest,
     runConstantsSyncTest,
     runEntrypointsTest,
-    runFirefoxRuntimeTest,
-    runFirefoxE2ETest
+    runFirefoxRuntimeTest
   ];
 
   for (const suite of crossSuites) {

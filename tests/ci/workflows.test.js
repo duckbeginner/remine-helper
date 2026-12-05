@@ -16,14 +16,25 @@ export async function run() {
 
   const releaseWorkflow = path.join(WORKFLOWS_DIR, 'release.yml');
   const syncWorkflow = path.join(WORKFLOWS_DIR, 'data-hub-sync.yml');
+  const ciWorkflow = path.join(WORKFLOWS_DIR, 'ci.yml');
 
-  runner.test('release.yml: 태그 릴리스 및 웹스토어 배포 워크플로우 검증', () => {
+  runner.test('ci.yml: PR 및 main 푸시 시 문법/린트/테스트 자동 검증 워크플로우 검증', () => {
+    assert(fs.existsSync(ciWorkflow), '.github/workflows/ci.yml 파일이 존재해야 합니다.');
+    const content = fs.readFileSync(ciWorkflow, 'utf8');
+    assert(content.includes('npm run check'), '문법 검사(npm run check)가 포함되어야 합니다.');
+    assert(content.includes('npm run lint'), '린트 검사(npm run lint)가 포함되어야 합니다.');
+    assert(content.includes('npm test'), '전체 테스트(npm test)가 포함되어야 합니다.');
+  });
+
+  runner.test('release.yml: 태그 릴리스, 사전 검증 및 웹스토어 배포 워크플로우 검증', () => {
     assert(fs.existsSync(releaseWorkflow), '.github/workflows/release.yml 파일이 존재해야 합니다.');
     const content = fs.readFileSync(releaseWorkflow, 'utf8');
 
     assert(content.includes('name:'), '워크플로우 이름이 정의되어야 합니다.');
     assert(content.includes('tags:'), '태그 트리거가 선언되어야 합니다.');
     assert(content.includes('actions/checkout@v4'), '최신 checkout 액션(v4)이 사용되어야 합니다.');
+    assert(content.includes('npm run check'), '패키징 전 문법 검증이 포함되어야 합니다.');
+    assert(content.includes('npm test'), '패키징 전 테스트 검증이 포함되어야 합니다.');
     assert(content.includes('scripts/package.sh'), '패키징 스크립트 실행 단계가 포함되어야 합니다.');
   });
 
@@ -34,6 +45,7 @@ export async function run() {
     assert(content.includes('schedule:'), '정기 스케줄 트리거가 선언되어야 합니다.');
     assert(content.includes('cron:'), 'cron 스케줄이 선언되어야 합니다.');
     assert(content.includes('concurrency:'), '동시성 락 concurrency가 선언되어야 합니다.');
+    assert(content.includes('docs/shared/schedule-core.js'), '공유 코어 엔진 경로 감시가 포함되어야 합니다.');
     assert(content.includes('fetch-all.js') || content.includes('fetch-data'), '데이터 수집 스크립트가 호출되어야 합니다.');
   });
 
@@ -53,5 +65,7 @@ export async function run() {
 }
 
 if (process.argv[1] && process.argv[1].endsWith('workflows.test.js')) {
-  run();
+  run().then(res => {
+    if (res.failed > 0) process.exit(1);
+  });
 }

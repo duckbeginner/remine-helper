@@ -269,11 +269,6 @@ test.describe('Client Extension UI - User Interactions E2E', () => {
     await expect(multiDayItem).toBeVisible();
     await expect(multiDayItem).toContainText('09/15~09/17');
 
-    await page.screenshot({
-      path: '/Users/luinhon/.gemini/antigravity/brain/f8e88ef5-6505-433b-973c-88ae72efafd9/client_phase5_multiday_list.png',
-      fullPage: false
-    });
-
     await multiDayItem.click();
     const modal = page.locator('#scheduleModalOverlay');
     await expect(modal).toBeVisible();
@@ -281,11 +276,6 @@ test.describe('Client Extension UI - User Interactions E2E', () => {
 
     const ytCard = modal.locator('.youtube-preview-card[data-video-id="dQw4w9WgXcQ"]');
     await expect(ytCard).toBeVisible();
-
-    await page.screenshot({
-      path: '/Users/luinhon/.gemini/antigravity/brain/f8e88ef5-6505-433b-973c-88ae72efafd9/client_phase5_modal_mediaids.png',
-      fullPage: false
-    });
   });
 
   // 6. Phase 5: 캘린더 연도 이동 시 ENSURE_SCHEDULE_YEAR 온디맨드 로드 요청
@@ -390,6 +380,30 @@ test.describe('Client Extension UI - User Interactions E2E', () => {
 
     await expect(page.locator('#scheduleModalOverlay')).toBeVisible();
     await expect(page.locator('#scheduleModalOverlay')).toContainText('2026.09.15 ~ 2026.09.17');
+  });
+
+  // 11. starAttendees 14px 미니 아바타 뱃지 DOM 렌더링 검증
+  test('Schedule Member Badges: starAttendees 유무에 따른 14px 미니 아바타 뱃지 렌더링', async ({ page }) => {
+    await page.locator('button.vtab-btn[data-target="tabSchedule"]').first().click();
+    await page.locator('#spViewListBtn').click();
+
+    const multiDayItem = page.locator('#tabScheduleList .schedule-item').filter({ hasText: '서울 팝업스토어 위크' });
+    await expect(multiDayItem).toBeVisible();
+    const multiDayAvatars = multiDayItem.locator('.attendee-mini-avatar');
+    expect(await multiDayAvatars.count()).toBe(2);
+    await expect(multiDayItem.locator('.attendee-mini-avatar[title="원이"]')).toBeVisible();
+    await expect(multiDayItem.locator('.attendee-mini-avatar[title="제나"]')).toBeVisible();
+
+    const avatarBox = await multiDayAvatars.first().evaluate((el) => {
+      const st = window.getComputedStyle(el);
+      return { width: st.width, height: st.height };
+    });
+    expect(avatarBox.width).toBe('14px');
+    expect(avatarBox.height).toBe('14px');
+
+    const janItem = page.locator('#tabScheduleList .schedule-item').filter({ hasText: '신년 팬사인회' });
+    await expect(janItem).toBeVisible();
+    expect(await janItem.locator('.attendee-mini-avatar').count()).toBe(0);
   });
 
 });

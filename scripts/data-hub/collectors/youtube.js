@@ -4,7 +4,7 @@
 import { OFFICIAL_CHANNEL_ID, OFFICIAL_PLAYLIST_ID, WONI_CHANNEL_ID } from '../constants.js';
 
 // XML 엔티티 디코딩
-function decodeXml(str) {
+export function decodeXml(str) {
   if (!str) return "";
   return str
     .replace(/&amp;/g, '&')
@@ -37,7 +37,7 @@ async function isVideoShorts(videoId, title, entryXml) {
 }
 
 // YouTube RSS XML 파싱
-async function parseYouTubeRss(xmlText, channelName = "") {
+export async function parseYouTubeRss(xmlText, channelName = "") {
   const rawEntries = [];
   const entryRegex = /<entry>([\s\S]*?)<\/entry>/g;
   let match;

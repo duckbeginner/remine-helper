@@ -1163,6 +1163,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 });
 
 export {
+  safeStorageGet,
+  safeStorageSet,
   sendNotification,
   checkUpcomingScheduleAlerts,
   checkDailyScheduleNotification,

@@ -16,10 +16,8 @@ export async function run() {
   const runner = new TestRunner('Build - Package Zip Output Integrity');
   runner.run();
 
-  // 패키지 디렉토리가 없거나 파일이 없으면 1회 패키징 실행
-  if (!fs.existsSync(PUBLISH_DIR) || fs.readdirSync(PUBLISH_DIR).filter(f => f.endsWith('.zip')).length === 0) {
-    execSync('bash scripts/package.sh', { cwd: BASE_DIR, stdio: 'pipe' });
-  }
+  // 항상 최신 소스 기준으로 패키징 실행
+  execSync('bash scripts/package.sh', { cwd: BASE_DIR, stdio: 'pipe' });
 
   const manifestPath = path.join(BASE_DIR, 'remine-helper/manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -41,6 +39,7 @@ export async function run() {
       assert(listing.includes('sidepanel.html'), 'sidepanel.html 누락');
       assert(listing.includes('dashboard.html'), 'dashboard.html 누락');
       assert(listing.includes('constants.js'), 'constants.js 누락');
+      assert(listing.includes('common/modules/schedule-store.js'), 'common/modules/schedule-store.js 누락');
       assert(listing.includes('icons/logo128.png'), 'icons/logo128.png 누락');
     });
 
@@ -49,6 +48,8 @@ export async function run() {
       assert(!listing.includes('.github'), '.github 폴더가 포함되면 안 됩니다.');
       assert(!listing.includes('.DS_Store'), '.DS_Store가 포함되면 안 됩니다.');
       assert(!listing.includes('_metadata/'), '_metadata가 포함되면 안 됩니다.');
+      assert(!listing.includes('test-sandbox.html'), 'test-sandbox.html이 포함되면 안 됩니다.');
+      assert(!listing.includes('test-sandbox.js'), 'test-sandbox.js가 포함되면 안 됩니다.');
     });
   });
 
@@ -56,5 +57,7 @@ export async function run() {
 }
 
 if (process.argv[1] && process.argv[1].endsWith('package-zip.test.js')) {
-  run();
+  run().then(res => {
+    if (res.failed > 0) process.exit(1);
+  });
 }

@@ -19,6 +19,19 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install Dependencies & Verify
+        run: |
+          npm ci
+          npm run check
+          npm run lint
+          npm test
+
       - name: Make Scripts Executable
         run: chmod +x scripts/*.sh
 

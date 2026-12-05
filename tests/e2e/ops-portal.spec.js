@@ -266,11 +266,6 @@ test.describe('Ops Portal - Comprehensive E2E Test Suite', () => {
     const badges = page.locator('.badge-multiday');
     await expect(badges.nth(0)).toContainText('07.29 ~ 08.03');
     await expect(badges.nth(1)).toContainText('08.12 ~ 08.14');
-
-    await page.screenshot({
-      path: '/Users/luinhon/.gemini/antigravity/brain/f8e88ef5-6505-433b-973c-88ae72efafd9/ops_phase4_multiday_list.png',
-      fullPage: false
-    });
   });
 
   // 8. Phase 4: 편집 모달 종료 날짜/시간 입력, 역전 가드, 프리뷰 및 저장 검증
@@ -310,11 +305,6 @@ test.describe('Ops Portal - Comprehensive E2E Test Suite', () => {
 
     const livePreview = page.locator('#formLivePreviewCard');
     await expect(livePreview).toContainText('08/15~08/17');
-
-    await page.screenshot({
-      path: '/Users/luinhon/.gemini/antigravity/brain/f8e88ef5-6505-433b-973c-88ae72efafd9/ops_phase4_edit_modal_endtime.png',
-      fullPage: false
-    });
 
     await page.click('#scheduleEditForm button[type="submit"]');
     await expect(editModal).not.toHaveClass(/active/);

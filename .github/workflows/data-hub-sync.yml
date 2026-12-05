@@ -11,6 +11,7 @@ on:
   push:
     paths:
       - 'scripts/data-hub/**'
+      - 'docs/shared/schedule-core.js'
       - '.github/workflows/data-hub-sync.yml'
   workflow_dispatch:
     inputs:

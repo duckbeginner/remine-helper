@@ -13,7 +13,11 @@ export class TestRunner {
 
   test(name, fn) {
     try {
-      fn();
+      const result = fn();
+      if (result && typeof result.then === 'function') {
+        result.catch(() => {});
+        throw new Error(`Async callback passed to synchronous runner.test("${name}"). Use await runner.testAsync(...) instead.`);
+      }
       console.log(`  ✅ 통과: ${name}`);
       this.passed++;
     } catch (err) {

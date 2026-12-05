@@ -29,6 +29,7 @@ export async function run() {
 
   runner.test('임시 및 디버그 스크립트 배제 검증', () => {
     assert(isGitIgnored('scratch/temp.js'), 'scratch/ 내부 파일은 무시되어야 합니다.');
+    assert(isGitIgnored('tests/sandbox/test-sandbox.html'), 'tests/sandbox/ 내부 파일은 무시되어야 합니다.');
     assert(isGitIgnored('temp/test.js'), 'temp/ 디렉터리는 무시되어야 합니다.');
     assert(isGitIgnored('debug_test.js'), 'debug_*.js 파일은 무시되어야 합니다.');
     assert(isGitIgnored('debug_test.mjs'), 'debug_*.mjs 파일은 무시되어야 합니다.');
@@ -92,5 +93,7 @@ export async function run() {
 }
 
 if (process.argv[1] && process.argv[1].endsWith('git-ignore-artifacts.test.js')) {
-  run();
+  run().then(res => {
+    if (res.failed > 0) process.exit(1);
+  });
 }

@@ -91,7 +91,7 @@ on:
     assert(!disabledYaml.match(/^\s*schedule:/m), '활성화된 schedule 키가 남아있지 않아야 합니다.');
   });
 
-  runner.test('isAlreadyReleased: 소개페이지(docs/index.html) 배포 완료 사전 감지 함수 검증', async () => {
+  await runner.testAsync('isAlreadyReleased: 소개페이지(docs/index.html) 배포 완료 사전 감지 함수 검증', async () => {
     const { isAlreadyReleased } = await import('../../scripts/check-chrome-store-version.mjs');
     assert(typeof isAlreadyReleased === 'function', 'isAlreadyReleased 함수가 정의되어 있어야 합니다.');
 
@@ -122,5 +122,7 @@ on:
 }
 
 if (process.argv[1] && process.argv[1].endsWith('release-automation.test.js')) {
-  run();
+  run().then(res => {
+    if (res.failed > 0) process.exit(1);
+  });
 }

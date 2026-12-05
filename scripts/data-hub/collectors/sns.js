@@ -159,6 +159,48 @@ async function fetchMnetSnsFeeds() {
   }
 }
 
+// Instagram 피드 중복 방지 키 추출
+export function getInstaKey(item) {
+  if (!item) return '';
+  if (item.shortcode) return item.shortcode;
+  const link = item.link || item.permalink || item.url || '';
+  const m = link.match(/\/(?:p|reel|reels)\/([^/?#]+)/i);
+  if (m) return m[1];
+  return String(item.id || '');
+}
+
+// SNS 피드 경량 슬림화 (썸네일/핵심 본문 보존)
+export function slimFeed(f, platform) {
+  if (platform === 'x') {
+    return {
+      id: f.id,
+      desc: f.desc && f.desc !== "내용 없음" ? String(f.desc).slice(0, 140) : undefined,
+      thumb: f.thumb && !f.thumb.includes("icons/rescene-logo.png") ? cleanUrl(f.thumb) : undefined,
+      link: f.link ? cleanUrl(f.link) : (f.id ? `https://twitter.com/RESCENEofficial/status/${f.id}` : undefined)
+    };
+  }
+  if (platform === 'instagram') {
+    const link = f.link || (f.shortcode ? `https://www.instagram.com/p/${f.shortcode}/` : '') || '';
+    const m = link.match(/\/(p|reel|reels)\/([^/?#]+)/i);
+    const shortcode = m ? m[2] : (f.shortcode || f.id);
+    const type = m ? m[1].toLowerCase() : (f.type || 'p');
+    return {
+      id: f.id,
+      shortcode,
+      type,
+      desc: f.desc && f.desc !== "내용 없음" ? String(f.desc).slice(0, 100) : undefined
+    };
+  }
+  if (platform === 'tiktok') {
+    return {
+      id: f.id,
+      title: f.title ? String(f.title).slice(0, 80) : undefined,
+      thumb: f.thumb || f.cover || undefined
+    };
+  }
+  return f;
+}
+
 // 전체 SNS 피드 수집 & 병합 진입점
 export async function collectSnsData() {
   console.log("▶ [SNS] 데이터 수집 시작 (Instagram, TikTok, X)...");
@@ -196,15 +238,6 @@ export async function collectSnsData() {
       seedTiktok = seedIds.map(id => ({ id: String(id) }));
     }
   } catch (e) {}
-
-  function getInstaKey(item) {
-    if (!item) return '';
-    if (item.shortcode) return item.shortcode;
-    const link = item.link || item.permalink || item.url || '';
-    const m = link.match(/\/(?:p|reel|reels)\/([^/?#]+)/i);
-    if (m) return m[1];
-    return String(item.id || '');
-  }
 
   // 1. Instagram 공식 피드 병합 (직접 수집 + 공식 Mnet 피드 + 이전 누적 공식 피드)
   let instagram = directInsta;
@@ -278,40 +311,6 @@ export async function collectSnsData() {
       xIdSet.add(pItem.id);
     }
   });
-
-  // 불필요한 대형 텍스트 필드를 정제하여 경량 슬림화하되, 썸네일과 본문 핵심 텍스트는 보존
-  function slimFeed(f, platform) {
-    if (platform === 'x') {
-      return {
-        id: f.id,
-        desc: f.desc && f.desc !== "내용 없음" ? String(f.desc).slice(0, 140) : undefined,
-        thumb: f.thumb && !f.thumb.includes("icons/rescene-logo.png") ? cleanUrl(f.thumb) : undefined,
-        link: f.link ? cleanUrl(f.link) : (f.id ? `https://twitter.com/RESCENEofficial/status/${f.id}` : undefined)
-      };
-    }
-    if (platform === 'instagram') {
-      const link = f.link || (f.shortcode ? `https://www.instagram.com/p/${f.shortcode}/` : '') || '';
-      const m = link.match(/\/(p|reel|reels)\/([^/?#]+)/i);
-      const shortcode = m ? m[2] : (f.shortcode || f.id);
-      const type = m ? m[1].toLowerCase() : (f.type || 'p');
-      return {
-        id: f.id,
-        shortcode,
-        type,
-        desc: f.desc && f.desc !== "내용 없음" ? String(f.desc).slice(0, 100) : undefined
-        // 클라이언트 공식 iframe 임베드에서 미사용하는 700자 만료 CDN thumb 및 중복 link 생략
-      };
-    }
-    if (platform === 'tiktok') {
-      return {
-        id: f.id,
-        title: f.title ? String(f.title).slice(0, 80) : undefined,
-        thumb: f.thumb || f.cover || undefined
-        // 클라이언트 모달 플레이어(openTiktokModal)에서 미사용하는 중복 link 생략
-      };
-    }
-    return f;
-  }
 
   instagram = instagram.map(f => slimFeed(f, 'instagram'));
   tiktok = tiktok.map(f => slimFeed(f, 'tiktok'));

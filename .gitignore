@@ -68,6 +68,7 @@ scripts/capture*
 scripts/sync*
 
 # Test sandboxes & developer playgrounds
+tests/sandbox/
 /test-sandbox.html
 /test-sandbox.js
 /test.html

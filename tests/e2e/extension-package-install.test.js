@@ -18,7 +18,8 @@ const userDataDir = path.resolve(rootDir, 'build', 'test-user-data');
 
 test.describe('Extension Package Integrity & Real Installation Test', () => {
   test.beforeAll(() => {
-    // 1. 배포 zip 파일 실존성 확인
+    // 1. 최신 소스 기준으로 패키징 실행
+    execSync('bash scripts/package.sh', { cwd: rootDir, stdio: 'pipe' });
     expect(fs.existsSync(chromeZipPath)).toBe(true);
     expect(fs.existsSync(firefoxZipPath)).toBe(true);
 
@@ -55,6 +56,7 @@ test.describe('Extension Package Integrity & Real Installation Test', () => {
       'common/templates.js',
       'common/theme-preload.js',
       'common/modules/calendar.js',
+      'common/modules/schedule-store.js',
       'common/modules/theme.js',
       'icons/logo16.png',
       'icons/logo128.png',
@@ -82,6 +84,10 @@ test.describe('Extension Package Integrity & Real Installation Test', () => {
   });
 
   test('2. 실제 Chrome 브라우저에 압축파일 로드(설치) 및 사이드패널 정상 구동 검증', async () => {
+    test.skip(
+      Boolean(process.env.CI && process.platform === 'linux' && !process.env.DISPLAY),
+      'Headless Linux CI without Xvfb cannot launch Chrome extensions with headless: false'
+    );
     // 실제 Chrome 확장 프로그램 로드 환경 시작 (확장 프로그램 지원을 위해 headless: false 설정)
     const context = await chromium.launchPersistentContext(userDataDir, {
       headless: false,

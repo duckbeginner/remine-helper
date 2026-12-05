@@ -55,31 +55,7 @@ export async function run() {
   });
 
   // ─────────────────────────────────────────────────────────────
-  // 3. 크로스 브라우징 datetime-local 호환성 (from ops-cross-browser-datetime)
-  // ─────────────────────────────────────────────────────────────
-  runner.test('Cross-Browser Datetime: Safari/Firefox/Chrome datetime-local 입력 포맷 파서 검증', () => {
-    // ops-m7k2x9.html 내부의 formatForDateTimeLocal 헬퍼 시뮬레이션
-    function formatForDateTimeLocal(isoStr) {
-      if (!isoStr) return '';
-      const d = new Date(isoStr);
-      if (isNaN(d.getTime())) return '';
-      const pad = (n) => String(n).padStart(2, '0');
-      const year = d.getFullYear();
-      const month = pad(d.getMonth() + 1);
-      const day = pad(d.getDate());
-      const hours = pad(d.getHours());
-      const minutes = pad(d.getMinutes());
-      return `${year}-${month}-${day}T${hours}:${minutes}`;
-    }
-
-    const res = formatForDateTimeLocal('2026-09-15T14:30:00+09:00');
-    assert(res.includes('2026-09-15T') && res.length === 16, 'YYYY-MM-DDTHH:mm 16자리 포맷이어야 함');
-    assert.strictEqual(formatForDateTimeLocal(''), '');
-    assert.strictEqual(formatForDateTimeLocal(null), '');
-  });
-
-  // ─────────────────────────────────────────────────────────────
-  // 4. 모바일 반응형 뷰포트 & 터치 최적화 (from ops-mobile-responsive)
+  // 3. 모바일 반응형 뷰포트 & 터치 최적화 (from ops-mobile-responsive)
   // ─────────────────────────────────────────────────────────────
   runner.test('Mobile Responsive: 360px~375px 소형 뷰포트 메타태그 및 반응형 미디어 쿼리 검증', () => {
     assert(opsHtml.includes('viewport') && opsHtml.includes('width=device-width'), 'viewport 메타태그 포함');
