@@ -51,6 +51,7 @@ import { run as runOpsLosslessLifecycleTest } from './docs/ops-lossless-lifecycl
 import { run as runOpsGistTruncationFallbackTest } from './docs/ops-gist-truncation-fallback.test.js';
 import { run as runScheduleFunctionalMatrixTest } from './schedule/schedule-functional-matrix.test.js';
 import { run as runPagesTest } from './docs/pages.test.js';
+import { run as runEmbedScheduleTest } from './docs/embed-schedule.test.js';
 import { run as runSeoTest } from './docs/seo.test.js';
 
 // 5. 크로스 플랫폼 및 설정 일치성 테스트
@@ -173,6 +174,7 @@ async function main() {
     runOpsGistTruncationFallbackTest,
     runScheduleFunctionalMatrixTest,
     runPagesTest,
+    runEmbedScheduleTest,
     runSeoTest
   ];
 

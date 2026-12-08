@@ -46,6 +46,10 @@ export async function run() {
     assert(content.includes('cron:'), 'cron 스케줄이 선언되어야 합니다.');
     assert(content.includes('concurrency:'), '동시성 락 concurrency가 선언되어야 합니다.');
     assert(content.includes('docs/shared/schedule-core.js'), '공유 코어 엔진 경로 감시가 포함되어야 합니다.');
+    assert(content.includes('docs/embed/**'), '임베드 보드 경로 감시가 포함되어야 합니다.');
+    assert(content.includes('generate-schedule-board.mjs'), '변경 감지 기반 스케줄 보드 PNG 생성 단계가 포함되어야 합니다.');
+    const boardScript = fs.readFileSync(path.resolve(WORKFLOWS_DIR, '../../scripts/data-hub/generate-schedule-board.mjs'), 'utf8');
+    assert(!/^\s*import\s+.*['"]@playwright\/test['"]/m.test(boardScript), '--check 모드가 npm ci 전에 실행되므로 @playwright/test는 동적 import여야 합니다.');
     assert(content.includes('fetch-all.js') || content.includes('fetch-data'), '데이터 수집 스크립트가 호출되어야 합니다.');
   });
 

@@ -12,6 +12,7 @@ on:
     paths:
       - 'scripts/data-hub/**'
       - 'docs/shared/schedule-core.js'
+      - 'docs/embed/**'
       - '.github/workflows/data-hub-sync.yml'
   workflow_dispatch:
     inputs:
@@ -60,3 +61,38 @@ jobs:
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
           GIST_ID: "44b49b328233ef6157499debe03f165c"
         run: node scripts/data-hub/upload-gist.js
+
+      - name: Check Schedule Board Image Diff
+        id: check_board
+        run: node scripts/data-hub/generate-schedule-board.mjs --check
+
+      - name: Install Playwright & Korean Fonts (Only if Changed)
+        if: steps.check_board.outputs.changed == 'true'
+        run: |
+          npm ci
+          sudo apt-get update && sudo apt-get install -y fonts-noto-cjk
+          npx playwright install --with-deps chromium
+
+      - name: Generate & Push Schedule Board PNGs (Only if Changed)
+        if: steps.check_board.outputs.changed == 'true'
+        run: |
+          node scripts/data-hub/generate-schedule-board.mjs --force
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/api/v1/schedule-board.png docs/api/v1/schedule-board-dark.png docs/api/v1/schedule-board.meta.json
+          if ! git diff --staged --quiet; then
+            git commit -m "chore(embed): update schedule board images [skip ci]"
+            PUSH_SUCCESS=false
+            for i in {1..3}; do
+              if git pull --rebase origin main && git push; then
+                PUSH_SUCCESS=true
+                break
+              fi
+              echo "⚠️ Git push 재시도 $i/3 실패, 3초 후 재시도..."
+              sleep 3
+            done
+            if [ "$PUSH_SUCCESS" != "true" ]; then
+              echo "❌ Git push 3회 재시도 모두 실패!"
+              exit 1
+            fi
+          fi

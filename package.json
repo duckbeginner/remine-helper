@@ -6,6 +6,7 @@
   "description": "RESCENE Remine Helper Extension & Data Hub",
   "scripts": {
     "fetch-data": "node scripts/data-hub/fetch-all.js",
+    "embed:board": "node scripts/data-hub/generate-schedule-board.mjs",
     "data-hub:squash": "node scripts/data-hub/tools/squash-overrides.js",
     "test:hub": "node tests/data-hub/schedule-pipeline.test.js && node scripts/data-hub/validate.js",
     "test": "node tests/run-all.js",
