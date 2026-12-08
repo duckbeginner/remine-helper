@@ -281,31 +281,36 @@ export async function run() {
         notifiedScheduleIds: {}
       });
 
-      const list = [
+      const dailyList = [
+        { id: 'mnet_ongoing', title: '오늘 진행 중 팝업', startTime: toLocalIso(yesterday), endTime: toLocalIso(tomorrow), typeText: '행사' },
+        { id: 'blip_today', title: '오늘 예정 음악방송', startTime: toLocalIso(now), isAllday: true, typeText: '방송' },
+        { id: 'yt_skip_daily', title: '공식 영상', startTime: toLocalIso(now), typeText: '영상' }
+      ];
+      const upcomingList = [
         { id: 'mnet_ongoing', title: '오늘 진행 중 팝업', startTime: toLocalIso(yesterday), endTime: toLocalIso(tomorrow), typeText: '행사' },
         { id: 'blip_soon', title: '곧 시작하는 음악방송', startTime: toLocalIso(soon), typeText: '방송' },
         { id: 'yt_skip', title: '공식 영상', startTime: toLocalIso(soon), typeText: '영상' }
       ];
 
-      assert.strictEqual(isVideoScheduleItem(list[2]), true);
-      assert.strictEqual(isVideoScheduleItem(list[0]), false);
+      assert.strictEqual(isVideoScheduleItem(upcomingList[2]), true);
+      assert.strictEqual(isVideoScheduleItem(dailyList[0]), false);
 
-      checkDailyScheduleNotification(list);
+      checkDailyScheduleNotification(dailyList);
       assert.strictEqual(notificationsCreated.length, 1, '오늘 알림 1회 발송');
       assert(notificationsCreated[0].opts.title.includes('오늘 2개의 일정이 있습니다'), '진행 중인 다일 일정(1건) + 오늘 시작 일정(1건) 총 2건이 포함되고 영상은 제외되어야 함');
       assert(!notificationsCreated[0].opts.message.includes('공식 영상'), '영상 일정은 제외되어야 함');
 
       // 같은 날 재호출 시 중복 발송 차단
-      checkDailyScheduleNotification(list);
+      checkDailyScheduleNotification(dailyList);
       assert.strictEqual(notificationsCreated.length, 1);
 
       // 임박 알림 검증
       notificationsCreated = [];
-      checkUpcomingScheduleAlerts(list);
+      checkUpcomingScheduleAlerts(upcomingList);
       assert.strictEqual(notificationsCreated.length, 1, '15분 뒤 일반 일정 1건 임박 알림 발송');
       assert(notificationsCreated[0].opts.message.includes('곧 시작하는 음악방송'));
       // 동일 ID 재호출 시 중복 발송 차단
-      checkUpcomingScheduleAlerts(list);
+      checkUpcomingScheduleAlerts(upcomingList);
       assert.strictEqual(notificationsCreated.length, 1);
     });
   } finally {
