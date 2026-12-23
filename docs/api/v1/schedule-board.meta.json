@@ -1,9 +1,9 @@
 {
   "version": "1.0.0",
-  "hash": "495a96888840a716358b0f27371d59d4da65564f3ab690509624efb18f6eeef8",
-  "kstDate": "2026-12-23",
-  "updatedAt": "2026-12-23T14:51:21.090Z",
-  "itemCount": 16,
+  "hash": "0629d10f66758a6c9bed97c191599b5c22a6cde9ce1e9cb7f65a0fa84c421790",
+  "kstDate": "2026-12-24",
+  "updatedAt": "2026-12-23T15:01:23.625Z",
+  "itemCount": 17,
   "files": [
     "schedule-board.png",
     "schedule-board-dark.png"
